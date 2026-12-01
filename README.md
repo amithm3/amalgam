@@ -17,6 +17,7 @@ It uses LPZ's MihawkGen neural generator to request one generated frame for each
 1. Cold boot the PS5 and start the normal OnionHEN/kstuff session and ELF loader. Keep GTA VI closed.
 2. Confirm HDR is Off and the display's 120 Hz and VRR settings are enabled.
 3. Send or launch [`install/payload/gk-lpz.elf`](install/payload/gk-lpz.elf) **once**, then start GTA VI. This is a manual payload; no autoloader or in-game menu is required. The resident launcher watches later game starts in the same boot.
+   The adjacent `install/payload/lpz_framegen.elf` is the original upstream LPZ binary retained by the fork; it is not this tested gk-lpz build.
 4. Check the game runs at normal speed. The payload writes `/data/lpz/auto.txt`, `/data/lpz/boot3.txt`, and `/data/lpz/mihawk.txt`. Successful startup logs include `HDMI 120 Hz confirmed`, `MihawkGen without Guard`, and `live FPS: cap=60 target=16666 us`.
 
 Cold reboot before switching to a different LPZ or gk-lpz build. v0.6 ignores `/data/gtavi-unlockfps/fps.txt` and fixes the settings below at build time. The runtime notification still uses LPZ's original text because changing that text would change the tested binary.
