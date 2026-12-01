@@ -1,12 +1,12 @@
 name: Test report
-description: Tried LPZ Framegen on your console? Tell me how it went (it worked or it didn't).
+description: Tried gk-lpz on your console? Tell me how it went (it worked or it didn't).
 title: "[Test] "
 labels: ["test report"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for helping! LPZ Framegen has only been tested on one console so far, so every report helps.
+        gk-lpz v0.6 has been tested on one base PS5, GTA VI PPSA38500 v01.002.001, with SDR and 120 Hz VRR. Reports from other setups help identify compatibility limits.
         Reports where it **worked** are just as useful as the ones where it didn't.
 
   - type: dropdown
@@ -40,8 +40,8 @@ body:
   - type: input
     id: lpz
     attributes:
-      label: LPZ Framegen version
-      placeholder: "e.g. v1.1.1"
+      label: gk-lpz version
+      placeholder: "e.g. v0.6"
     validations:
       required: true
 
@@ -56,6 +56,12 @@ body:
       required: true
 
   - type: input
+    id: display
+    attributes:
+      label: Display mode
+      placeholder: "e.g. 4K 120 Hz VRR, SDR"
+
+  - type: input
     id: others
     attributes:
       label: Other payloads or patches loaded
@@ -67,9 +73,9 @@ body:
     attributes:
       label: Did it work?
       options:
-        - "Yes, 60 FPS and it looks good"
+        - "Yes, 2× generation and clean image"
         - "Yes, but with visual problems"
-        - "No, it stays at 30 FPS"
+        - "No, frame generation did not start"
         - "No, the game crashes or the console freezes"
     validations:
       required: true
