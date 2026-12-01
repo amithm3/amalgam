@@ -2,13 +2,17 @@
 Na 1a vez: se o jogo esta em HDR (byte de formato 24 em 0xE7BBA94, o mesmo que o jogo le logo antes do registro),
 NAO acrescenta nada (estado 3) - o jogo fica como sem o LPZ (em HDR a frame gen nao funciona ainda, e o 3o buffer
 junto dos buffers de 10 bits travou o console ao fechar o jogo). Em SDR: aloca e mapeia um buffer 4K (32 MiB), poe
-na tabela do jogo logo apos os dele e registra count+1. Depois segue para o stub original.
+na tabela do jogo logo apos os dele e registra count+1. Se o jogo registrar os seus buffers de novo, reusa o buffer
+existente e acrescenta-o de novo; nao aloca outro. Depois segue para o stub original.
 Estado (CAVE_STATE): +0 estado (2 = pronto, 3 = HDR: nada feito), +4 indice do 3o, +8 va, +0x10 phys, +0x18 rc alloc,
-+0x1c rc map, +0x20 count original. Monta com o clang (sintaxe Intel); enderecos absolutos (eboot em 0x400000)."""
++0x1c rc map, +0x20 count original, +0x30 registros extras, +0x34 re-adicoes. Monta com o clang (sintaxe Intel);
+enderecos absolutos (eboot em 0x400000)."""
 import os, subprocess, tempfile
 B = 0x400000
 CAVE = B + 0x8f6bc00
-STATE = B + 0xE7C7F00
+STATE = B + 0xE7C6F80          # 0x80 bytes just below the frame-gen state page (0xE7C7000). Was 0xE7C7F00, where other game
+                               # patches (ps-patch-system) keep an 8-byte record and overwrote ours (LPZ PR #12). boot3
+                               # checks the 0x80 bytes are zero before using them.
 FMT = B + 0xE7BBA94            # formato dos buffers de tela do jogo: 28 SDR (8 bits), 24 HDR (10 bits)
 REG2, ALLOC, MAP, DMSIZE = B + 0x8f678e0, B + 0x8f669f0, B + 0x8f66a10, B + 0x8f66a00
 HOOK = B + 0x851e0d5
@@ -24,6 +28,8 @@ push r8
 push r9
 sub rsp, 0x20
 movabs rax, {STATE:#x}
+cmp dword ptr [rax], 2
+je again
 cmp dword ptr [rax], 0
 jne done
 mov dword ptr [rax + 0x20], r8d
@@ -77,6 +83,30 @@ mov qword ptr [rcx + 0x10], 0
 mov qword ptr [rcx + 0x18], 0
 inc dword ptr [rbp - 0x28]
 mov dword ptr [rdx], 2
+jmp done
+again:
+inc dword ptr [rax + 0x30]
+movabs rcx, {FMT:#x}
+movzx ecx, byte ptr [rcx]
+cmp ecx, 24
+je done
+cmp dword ptr [rbp - 0x18], 0
+jne done
+mov r8d, dword ptr [rbp - 0x28]
+cmp r8d, dword ptr [rax + 0x20]
+jne done
+cmp r8d, dword ptr [rax + 4]
+jne done
+mov rcx, qword ptr [rbp - 0x20]
+shl r8, 5
+add rcx, r8
+mov rdx, qword ptr [rax + 8]
+mov qword ptr [rcx], rdx
+mov qword ptr [rcx + 8], 0
+mov qword ptr [rcx + 0x10], 0
+mov qword ptr [rcx + 0x18], 0
+inc dword ptr [rbp - 0x28]
+inc dword ptr [rax + 0x34]
 done:
 add rsp, 0x20
 pop r9
@@ -87,12 +117,13 @@ pop rsi
 pop rdi
 pop rbp
 """
-llvm = r'C:/Program Files/LLVM/bin/'
+CLANG = os.environ.get('CLANG', 'clang')          # LLVM tools (on PATH, or named by CLANG / OBJCOPY)
+OBJCOPY = os.environ.get('OBJCOPY', 'llvm-objcopy')
 tmp = tempfile.mkdtemp()
 s, o, b = (os.path.join(tmp, x) for x in ('c.s', 'c.o', 'c.bin'))
 open(s, 'w').write(src)
-subprocess.check_call([llvm + 'clang.exe', '-target', 'x86_64-unknown-none', '-c', s, '-o', o])
-subprocess.check_call([llvm + 'llvm-objcopy.exe', '-O', 'binary', '--only-section=.text', o, b])
+subprocess.check_call([CLANG, '-target', 'x86_64-unknown-none', '-c', s, '-o', o])
+subprocess.check_call([OBJCOPY, '-O', 'binary', '--only-section=.text', o, b])
 code = open(b, 'rb').read()
 code += b'\xe9' + ((REG2 - (CAVE + len(code) + 5)) & 0xffffffff).to_bytes(4, 'little')   # jmp REG2
 hook = b'\xe8' + ((CAVE - (HOOK + 5)) & 0xffffffff).to_bytes(4, 'little')                 # call CAVE

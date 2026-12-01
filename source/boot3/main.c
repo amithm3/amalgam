@@ -20,12 +20,16 @@
 #include <unistd.h>
 #include <time.h>
 #include <ps5/kernel.h>
+#include "../shared/fps_compat.h"
+#include "../shared/app_info.h"
+#ifndef LPZ_NO_120
+#include "force120.h"
+#endif
 #ifdef FOUR_BUF
 #include "cave4.h"   /* versao Private: 3o e 4o buffer (quadro extra quando o jogo atrasa) */
 #else
 #include "cave.h"
 #endif
-typedef struct { uint32_t app_id; uint64_t u1; uint32_t app_type; char title_id[10]; char u2[0x3c]; } app_info_t;
 int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
 int sceNotificationSend(int userId, bool isLogged, const char *payload);
 static void notify(const char *msg) {
@@ -34,6 +38,9 @@ static void notify(const char *msg) {
   sceNotificationSend(0xFE, true, buf);
 }
 #define BASE            0x400000UL
+#ifndef LPZ_VERSION
+#define LPZ_VERSION "dev"   /* build.sh passes the git version */
+#endif
 #define HEAP_IMM        (BASE + 0x3e0fb70)   /* b8 50350000 (Pro) bb 802d0000 (base) */
 #define HEAP_CREATED    (BASE + 0xe3d1f20)   /* qword: paginas do heap, 0 ate ser criado */
 #define HEAP_PAGES_STOCK 0x2d80u             /* 728 MB em paginas de 64 KB */
@@ -43,6 +50,11 @@ static void notify(const char *msg) {
 #define POOL_CUT         0x8000000ULL        /* 128 MB tirados do pool principal */
 #endif
 static const uint8_t STOCK[10] = {0xb8, 0x50, 0x35, 0x00, 0x00, 0xbb, 0x80, 0x2d, 0x00, 0x00};
+static const uint32_t POOL_RVAS[10] = {0xc7a3e1u, 0xc7a627u, 0x148f3b7u, 0x64a230eu, 0x67a2cf2u,
+                                       0x8480de4u, 0x84811d7u, 0x85443a4u, 0x8b032ecu, 0x8b03968u};
+static const uint64_t POOL_STOCK = 0x185c00000ULL;
+static const uint64_t POOL_NEW = 0x185c00000ULL - POOL_CUT;
+static struct fps_compat g_fps;
 
 static FILE *g_log;
 static long ms_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000L + t.tv_nsec / 1000000L; }
@@ -56,11 +68,13 @@ static pid_t find_game(void) {
   for (char *p = buf; p < (char *)buf + sz;) { struct kinfo_proc *ki = (struct kinfo_proc *)p; if (ki->ki_structsize <= 0) break; p += ki->ki_structsize;
     if (strcmp(ki->ki_comm, "eboot.bin")) continue;
     app_info_t ai; memset(&ai, 0, sizeof ai);
-    if (!sceKernelGetAppInfo(ki->ki_pid, &ai) && strstr(ai.title_id, "38500")) { found = ki->ki_pid; break; } }
+    if (!sceKernelGetAppInfo(ki->ki_pid, &ai) && !strcmp(ai.title_id, GTA6_TITLE_ID)) { found = ki->ki_pid; break; } }
   free(buf); return found;
 }
 static int write_code(pid_t pid, intptr_t addr, const void *buf, size_t len) {
   if (!kernel_proc_copyin(pid, buf, addr, len)) return 0;
+  uint8_t probe;   /* process gone or address not mapped: do not touch its memory map */
+  if (kernel_proc_copyout(pid, addr, &probe, 1)) return -1;
   intptr_t pg = addr & ~0x3fffL; size_t n = ((addr + len + 0x3fff) & ~0x3fffL) - pg;
   int old = kernel_get_vmem_protection(pid, pg, n);
   if (kernel_mprotect(pid, pg, n, PROT_READ | PROT_WRITE | PROT_EXEC)) return -1;
@@ -68,6 +82,184 @@ static int write_code(pid_t pid, intptr_t addr, const void *buf, size_t len) {
   kernel_mprotect(pid, pg, n, old);
   return rc;
 }
+static void restore_pool(pid_t pid) {
+  for (int i = 9; i >= 0; i--) {
+    uint64_t now;
+    if (!kernel_proc_copyout(pid, BASE + POOL_RVAS[i], &now, 8) && now == POOL_NEW)
+      write_code(pid, BASE + POOL_RVAS[i], &POOL_STOCK, 8);
+  }
+}
+
+/* The original FPS Unlocker writes these exact game-version sites.  In this
+ * merged build boot3 owns them; a second FPS Unlocker must not run. */
+struct fps_site { uint32_t rva; uint8_t len, orig[8], patch[8]; uint64_t ctx; };
+static struct fps_site g_fps_sites[] = {
+  {0x3f73e51u, 6, {0x8b,0x83,0x1c,0x0e,0x00,0x00}, {0}, 0x3e0bbde362dba7f3ULL},
+  {0x40d2be1u, 7, {0x41,0x8b,0x86,0x04,0x02,0x00,0x00}, {0}, 0x612e1eaefff59585ULL},
+  {0x3f73ecdu, 6, {0x8b,0x80,0x14,0x06,0x00,0x00}, {0xb8,0xb8,0x0b,0x00,0x00,0x90}, 0x93cde36a8c8b7db0ULL},
+  {0x41ec831u, 8, {0xc5,0xfa,0x11,0x05,0x67,0xec,0x9b,0x06}, {0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90}, 0x5f713fd4d534090cULL},
+  {0x44a326eu, 1, {0x3c}, {0x78}, 0x688b4cbd1a0b7ff8ULL},
+  {0x44a3288u, 1, {0x3d}, {0x79}, 0xdb5a92473b057f4fULL},
+  {0x851c81eu, 1, {0x3c}, {0x78}, 0xcc6f0a5e40303bcdULL},
+  {0x851c838u, 1, {0x3d}, {0x79}, 0xf393f34de076068cULL},
+  {0x852228cu, 1, {0x3c}, {0x78}, 0x3cb180183b575878ULL},
+  {0x85222a7u, 1, {0x3d}, {0x79}, 0x585096add6e63974ULL}
+};
+#define FPS_SITES (sizeof g_fps_sites / sizeof g_fps_sites[0])
+static void u32le(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
+static uint64_t context_hash(const uint8_t *p) {
+  uint64_t h = 0xcbf29ce484222325ULL;
+  for (int i = 0; i < 64; i++) h = (h ^ p[i]) * 0x100000001b3ULL;
+  return h;
+}
+static int fps_preflight(pid_t pid) {
+  const size_t n = FPS_SITES;  /* validate the 120 Hz group before modifying anything */
+  u32le(g_fps_sites[0].patch + 1, g_fps.fps);
+  g_fps_sites[0].patch[0] = 0xb8; g_fps_sites[0].patch[5] = 0x90;
+  u32le(g_fps_sites[1].patch + 1, g_fps.fps);
+  g_fps_sites[1].patch[0] = 0xb8; g_fps_sites[1].patch[5] = 0x66; g_fps_sites[1].patch[6] = 0x90;
+  for (size_t i = 0; i < n; i++) {
+    uint8_t now[64]; struct fps_site *s = &g_fps_sites[i];
+    if (kernel_proc_copyout(pid, BASE + s->rva - 32, now, sizeof now) ||
+        context_hash(now) != s->ctx || memcmp(now + 32, s->orig, s->len)) {
+      fprintf(g_log, "fps preflight: site %zu (%#x) changed; no memory modified\n", i, s->rva);
+      return -1;
+    }
+  }
+  return 0;
+}
+#if !defined(LPZ_HEADLESS) || defined(LPZ_TIMING_ONLY)
+static int fps_apply(pid_t pid) {
+  const size_t n = 4;  /* 120 Hz dividers wait for confirmed HDMI negotiation */
+  /* These instructions must be patched before game startup.  The live RAM
+   * frame-time globals are initialized later, so Mihawk updates them after
+   * the game has reached its in-game stage. */
+  size_t code_done = 0;
+  for (; code_done < n; code_done++) {
+    struct fps_site *s = &g_fps_sites[code_done]; uint8_t now[8];
+    if (write_code(pid, BASE + s->rva, s->patch, s->len) ||
+        kernel_proc_copyout(pid, BASE + s->rva, now, s->len) || memcmp(now, s->patch, s->len)) goto rollback;
+  }
+  fprintf(g_log, "fps unlocker timing applied: cap=%u real, requested refresh=%u, target generated=%u, scale=%u%%\n",
+          g_fps.fps, g_fps.refresh_hz, g_fps.fps * 2, g_fps.res_pct);
+  return 0;
+rollback:
+  /* Also restore the failed site: a copyin may have written only part of it. */
+  if (code_done < n) code_done++;
+  while (code_done) { struct fps_site *s = &g_fps_sites[--code_done];
+    write_code(pid, BASE + s->rva, s->orig, s->len); }
+  fprintf(g_log, "fps unlocker integrated: write failed; rollback attempted\n");
+  return -1;
+}
+#endif
+#ifndef LPZ_NO_120
+static int fps_apply_120(pid_t pid) {
+  size_t done = 0, touched = 0;
+  for (; done < 6; done++) {
+    struct fps_site *s = &g_fps_sites[4 + done]; uint8_t now = 0;
+    if (kernel_proc_copyout(pid, BASE + s->rva, &now, 1) || now != s->orig[0]) goto rollback;
+    touched = done + 1;  /* this site may have been partly written */
+    if (write_code(pid, BASE + s->rva, s->patch, 1) ||
+        kernel_proc_copyout(pid, BASE + s->rva, &now, 1) || now != s->patch[0]) goto rollback;
+  }
+  fprintf(g_log, "force120hz: six flip-rate dividers applied and verified\n");
+  return 1;
+rollback:
+  while (touched) { struct fps_site *s = &g_fps_sites[4 + --touched];
+    write_code(pid, BASE + s->rva, s->orig, 1); }
+  fprintf(g_log, "force120hz: divider write failed; rollback attempted\n");
+  return 0;
+}
+
+/* Match v1.21's video-output sequence. Every destination is verified before
+ * writing; the executable wrapper and symbol block are inert until the
+ * single sceVideoOutOpen GOT pointer is changed last. */
+static int force120_stage(pid_t pid, const struct force120_syms *syms, uint64_t got) {
+  const uint64_t cave_va = BASE + FORCE120_CAVE_RVA;
+  uint64_t current_got = 0;
+  if (kernel_proc_copyout(pid, BASE + FORCE120_GOT_RVA, &current_got, 8) ||
+      current_got != got || got != syms->fn_open) {
+    fprintf(g_log, "force120hz: GOT changed before installation; 60 Hz fallback\n"); return 0;
+  }
+  uint8_t want[sizeof force120_template], cave[sizeof force120_template], symcur[sizeof *syms];
+  uint32_t status = 0;
+  force120_build(want);
+  if (kernel_proc_copyout(pid, cave_va, cave, sizeof cave) ||
+      kernel_proc_copyout(pid, BASE + FORCE120_SYM_RVA, symcur, sizeof symcur) ||
+      kernel_proc_copyout(pid, BASE + FORCE120_STATUS_RVA, &status, 4)) {
+    fprintf(g_log, "force120hz: could not read cave/symbol/status memory; 60 Hz fallback\n"); return 0;
+  }
+  int clean_cave_zero = 1, clean_cave_cc = 1, clean_sym_zero = 1, clean_sym_cc = 1;
+  for (size_t i = 0; i < sizeof cave; i++) { clean_cave_zero &= cave[i] == 0; clean_cave_cc &= cave[i] == 0xcc; }
+  for (size_t i = 0; i < sizeof symcur; i++) { clean_sym_zero &= symcur[i] == 0; clean_sym_cc &= symcur[i] == 0xcc; }
+  if ((!clean_cave_zero && !clean_cave_cc) || (!clean_sym_zero && !clean_sym_cc) || status) {
+    fprintf(g_log, "force120hz: cave/symbol/status already occupied; 60 Hz fallback\n"); return 0;
+  }
+  if (write_code(pid, BASE + FORCE120_SYM_RVA, syms, sizeof *syms) ||
+      write_code(pid, cave_va, want, sizeof want)) {
+    fprintf(g_log, "force120hz: failed to stage wrapper; 60 Hz fallback\n"); return 0;
+  }
+  uint8_t check[sizeof force120_template]; struct force120_syms check_syms;
+  if (kernel_proc_copyout(pid, cave_va, check, sizeof check) || memcmp(check, want, sizeof want) ||
+      kernel_proc_copyout(pid, BASE + FORCE120_SYM_RVA, &check_syms, sizeof check_syms) || memcmp(&check_syms, syms, sizeof *syms)) {
+    fprintf(g_log, "force120hz: staged wrapper verification failed; 60 Hz fallback\n"); return 0;
+  }
+  if (write_code(pid, BASE + FORCE120_GOT_RVA, &cave_va, 8)) {
+    fprintf(g_log, "force120hz: GOT write failed; 60 Hz fallback\n"); return 0;
+  }
+  uint64_t verify_got = 0;
+  if (kernel_proc_copyout(pid, BASE + FORCE120_GOT_RVA, &verify_got, 8) || verify_got != cave_va) {
+    write_code(pid, BASE + FORCE120_GOT_RVA, &got, 8);
+    fprintf(g_log, "force120hz: GOT verification failed; restoration attempted\n"); return 0;
+  }
+  return 1;
+}
+
+static int force120_negotiate(pid_t pid) {
+  struct force120_syms syms = {0}; uint32_t vo = 0;
+  uint64_t got = 0; uint32_t status = 0;
+  for (unsigned i = 0; i < 800; i++) {
+    if (kill(pid, 0)) return 0;
+    if (!kernel_dynlib_handle(pid, "libSceVideoOut.sprx", &vo) && vo) {
+      syms.fn_open = (uint64_t)kernel_dynlib_dlsym(pid, vo, "sceVideoOutOpen");
+      syms.fn_is_supported = (uint64_t)kernel_dynlib_dlsym(pid, vo, "sceVideoOutIsOutputSupported");
+      syms.fn_configure = (uint64_t)kernel_dynlib_dlsym(pid, vo, "sceVideoOutConfigureOutput");
+      if (syms.fn_open && syms.fn_is_supported && syms.fn_configure &&
+          !kernel_proc_copyout(pid, BASE + FORCE120_GOT_RVA, &got, 8) && got == syms.fn_open) break;
+    }
+    usleep(5000);
+  }
+  if (!syms.fn_open || !syms.fn_is_supported || !syms.fn_configure || !got) {
+    fprintf(g_log, "force120hz: VideoOut symbols/GOT unavailable after 4s; 60 Hz fallback\n"); return 0;
+  }
+  if (got != syms.fn_open) {
+    fprintf(g_log, "force120hz: known GOT slot %#lx != sceVideoOutOpen %#lx; 60 Hz fallback\n", got, syms.fn_open);
+    return 0;
+  }
+  if (kill(pid, SIGSTOP)) {
+    fprintf(g_log, "force120hz: could not pause game for GOT installation; 60 Hz fallback\n"); return 0;
+  }
+  usleep(1000);
+  int installed = force120_stage(pid, &syms, got);
+  if (kill(pid, SIGCONT)) fprintf(g_log, "force120hz: warning: SIGCONT failed after installation\n");
+  if (!installed) return 0;
+  fprintf(g_log, "force120hz: sceVideoOutOpen hooked; waiting for HDMI result\n");
+  for (unsigned i = 0; i < 300; i++) {
+    if (kill(pid, 0)) return 0;
+    if (!kernel_proc_copyout(pid, BASE + FORCE120_STATUS_RVA, &status, 4) && (status == 1 || status == 2)) break;
+    usleep(50000);
+  }
+  if (status == 1) {
+    fprintf(g_log, "force120hz: HDMI 120 Hz confirmed\n");
+    if (fps_apply_120(pid)) {
+      const uint8_t auto_lock = 0xff;
+      kernel_proc_copyin(pid, &auto_lock, BASE + FORCE120_FRAMELOCK_RVA, 1);
+      return 1;
+    }
+  } else fprintf(g_log, "force120hz: HDMI result=%u; keeping 60 Hz dividers\n", status);
+  return 0;
+}
+#endif
 /* com o processo congelado: 1 = aplicado, 0 = ainda nao carregado (tentar de novo), <0 = desistir */
 static int try_patch(pid_t pid) {
   uint8_t cur[10]; uint64_t created = 0;
@@ -79,35 +271,65 @@ static int try_patch(pid_t pid) {
   }
   if (kernel_proc_copyout(pid, HEAP_CREATED, &created, 8)) return 0;
   if (created) { fprintf(g_log, "tarde demais: heap ja criado (%lu paginas)\n", created); return -2; }
+  /* the third-buffer record must be free (zero) before anything is changed: another game patch keeping data there would
+   * be overwritten, and would overwrite ours (LPZ PR #12 found one at the old address 0xE7C7F00) */
+  { uint8_t rec[0x80]; int used = 0;
+    if (kernel_proc_copyout(pid, CAVE_STATE, rec, sizeof rec)) return 0;
+    for (size_t i = 0; i < sizeof rec; i++) used |= rec[i];
+    if (used) { fprintf(g_log, "registro do 3o buffer (%#llx) em uso por outra coisa: nada aplicado\n", (unsigned long long)CAVE_STATE); return -8; } }
+  /* Validate every owner-specific hook before shrinking the game's pool.
+   * The previous order could leave a smaller pool when the cave hook was
+   * already occupied by a second patch. */
+  uint8_t h[5], cave[sizeof CAVE_CODE]; int cave_used = 0;
+  if (kernel_proc_copyout(pid, CAVE_HOOK, h, sizeof h)) return 0;
+  if (memcmp(h, CAVE_ORIG, sizeof h)) {
+    fprintf(g_log, "chamada do registro diferente: %02x%02x%02x%02x%02x\n", h[0], h[1], h[2], h[3], h[4]); return -5;
+  }
+  if (kernel_proc_copyout(pid, CAVE_ADDR, cave, sizeof cave)) return 0;
+  for (size_t i = 0; i < sizeof cave; i++) cave_used |= cave[i];
+  if (cave_used) { fprintf(g_log, "cave do 3o buffer em uso: nada aplicado\n"); return -8; }
+  if (fps_preflight(pid)) return -9;
   /* memoria para a frame gen: tirada do POOL PRINCIPAL do jogo (streaming, 6236 MB), como o
    * unlocker faz no base_highres; o heap de render fica no tamanho original (resolucao maior). */
-  static const uint32_t POOL_RVAS[10] = {0xc7a3e1u, 0xc7a627u, 0x148f3b7u, 0x64a230eu, 0x67a2cf2u,
-                                         0x8480de4u, 0x84811d7u, 0x85443a4u, 0x8b032ecu, 0x8b03968u};
-  const uint64_t POOL_STOCK = 0x185c00000ULL, POOL_NEW = POOL_STOCK - POOL_CUT;
   for (int i = 0; i < 10; i++) {
     uint64_t v = 0; kernel_proc_copyout(pid, BASE + POOL_RVAS[i], &v, 8);
     if (v != POOL_STOCK) { fprintf(g_log, "pool: local %d diferente (%#lx)\n", i, v); return -7; }
   }
-  int rc = 0;
-  for (int i = 0; i < 10 && !rc; i++) {
-    rc = write_code(pid, BASE + POOL_RVAS[i], &POOL_NEW, 8);
-    uint64_t v = 0; kernel_proc_copyout(pid, BASE + POOL_RVAS[i], &v, 8);
-    if (v != POOL_NEW) rc = -1;
+  int pool_written = 0, hook_attempted = 0, fail = -3;
+  for (int i = 0; i < 10; i++) {
+    uint64_t v = 0; pool_written = i + 1;
+    if (write_code(pid, BASE + POOL_RVAS[i], &POOL_NEW, 8) ||
+        kernel_proc_copyout(pid, BASE + POOL_RVAS[i], &v, 8) || v != POOL_NEW) goto rollback;
   }
-  fprintf(g_log, "pool principal: %lu -> %lu MB rc=%d (heap de render original, %u MB)\n",
-          POOL_STOCK >> 20, POOL_NEW >> 20, rc, HEAP_PAGES_STOCK / 16);
-  if (rc != 0) return -3;
-  /* rotina do 3o buffer + troca da chamada do registro */
-  uint8_t h[5]; kernel_proc_copyout(pid, CAVE_HOOK, h, 5);
-  if (memcmp(h, CAVE_ORIG, 5)) { fprintf(g_log, "chamada do registro diferente: %02x%02x%02x%02x%02x\n", h[0], h[1], h[2], h[3], h[4]); return -5; }
-  static const uint8_t zero[0x28];
-  kernel_proc_copyin(pid, zero, CAVE_STATE, sizeof zero);
-  int r1 = write_code(pid, CAVE_ADDR, CAVE_CODE, sizeof CAVE_CODE);
-  int r2 = write_code(pid, CAVE_HOOK, CAVE_CALL, 5);
-  uint8_t c1[16], c2[5]; kernel_proc_copyout(pid, CAVE_ADDR, c1, 16); kernel_proc_copyout(pid, CAVE_HOOK, c2, 5);
-  int ok = !memcmp(c1, CAVE_CODE, 16) && !memcmp(c2, CAVE_CALL, 5);
-  fprintf(g_log, "3o buffer: rotina rc=%d gancho rc=%d confere=%d\n", r1, r2, ok);
-  return ok ? 1 : -6;
+  fprintf(g_log, "pool principal: %lu -> %lu MB (heap de render original, %u MB)\n",
+          POOL_STOCK >> 20, POOL_NEW >> 20, HEAP_PAGES_STOCK / 16);
+  /* Leave the code cave inert until the five-byte hook is verified. */
+  fail = -6;
+  if (write_code(pid, CAVE_ADDR, CAVE_CODE, sizeof CAVE_CODE)) goto rollback;
+  { uint8_t chk[sizeof CAVE_CODE];
+    if (kernel_proc_copyout(pid, CAVE_ADDR, chk, sizeof chk) || memcmp(chk, CAVE_CODE, sizeof chk)) goto rollback; }
+  hook_attempted = 1;
+  if (write_code(pid, CAVE_HOOK, CAVE_CALL, 5) ||
+      kernel_proc_copyout(pid, CAVE_HOOK, h, sizeof h) || memcmp(h, CAVE_CALL, sizeof h)) goto rollback;
+#ifndef LPZ_HEADLESS
+  fail = -10;
+  if (fps_apply(pid)) goto rollback;
+  fprintf(g_log, "3o buffer: routine and hook verified; fps settings applied\n");
+#else
+  #ifdef LPZ_TIMING_ONLY
+  fail = -10;
+  if (fps_apply(pid)) goto rollback;
+  fprintf(g_log, "3o buffer: routine and hook verified; FPS cap and timer floor applied; LPZ visuals retained\n");
+  #else
+  fprintf(g_log, "3o buffer: routine and hook verified; LPZ-only, FPS cap unchanged\n");
+  #endif
+#endif
+  return 1;
+rollback:
+  if (hook_attempted) write_code(pid, CAVE_HOOK, CAVE_ORIG, sizeof CAVE_ORIG);
+  while (pool_written) write_code(pid, BASE + POOL_RVAS[--pool_written], &POOL_STOCK, 8);
+  fprintf(g_log, "boot3: failure %d; hook/pool rollback attempted\n", fail);
+  return fail;
 }
 /* Correcoes do jogo trazidas do gtavi-unlockfps (PPSA38500 01.002.001), so as correcoes:
  *  close_fix   - CE-108255-1 ao fechar o jogo: pula a checagem sincrona SAVEDATAA00/SPACECHECK00.dat
@@ -140,47 +362,83 @@ static const struct fix_site GFX_FIX[] = {
   {0x3f741b9u, 6, {0x8b,0x83,0xa8,0x0d,0x00,0x00}, {0x31,0xc0,0x90,0x90,0x90,0x90}},   /* volumetricos (raymarch) tier 0 */
   {0x3f741c5u, 6, {0x8b,0x83,0xa4,0x0d,0x00,0x00}, {0x31,0xc0,0x90,0x90,0x90,0x90}},   /* volumetricos (luz) tier 0 */
 };
+#if !defined(LPZ_HEADLESS) || defined(LPZ_PERF_EXTRAS) || defined(LPZ_OPT_REFL)
+static const struct fix_site LOW_REFL_MAP[] = {
+  {0x3f73f11u, 7, {0x83,0xbb,0x88,0x0c,0x00,0x00,0x00}, {0x39,0xc0,0x90,0x90,0x90,0x90,0x90}}
+};
+#endif
+#if !defined(LPZ_HEADLESS) || defined(LPZ_PERF_EXTRAS) || defined(LPZ_OPT_BVH)
+static const struct fix_site LOW_BVH[] = {
+  {0x3f7444fu, 6, {0x8b,0x83,0xbc,0x0c,0x00,0x00}, {0x31,0xc0,0x90,0x90,0x90,0x90}}
+};
+#endif
 /* resolucao interna: TAA2U::Update() vira "escala fixa" (18 bytes): mov eax,<escala>; mov [rdi+0x90],eax;
  * mov [rdi+0x94],eax; ret. A frame gen foi feita para 60% (2304x1296 numa saida 4K). */
 static struct fix_site g_res_fix = {0x62eadc0u, 18,
   {0xc4,0xe2,0x79,0x18,0x05,0x23,0x0c,0x99,0x03,0xc5,0xf8,0x13,0x87,0x90,0x00,0x00,0x00,0xc3}, {0}};
-static int read_res_pct(void) {   /* "res_pct=" no config do LPZ (menu: Render resolution); padrao 60 */
-  int v = 60; FILE *c = fopen("/data/lpz/config.txt", "r");
-  if (c) { char l[128]; while (fgets(l, sizeof l, c)) if (!strncmp(l, "res_pct=", 8)) v = atoi(l + 8); fclose(c); }
-  return v >= 50 && v <= 67 ? v : 60;
-}
-static int read_native_gfx(void) {   /* "graficos_nativos=1" no config do LPZ (menu: Graphics = Native) */
-  int v = 0; FILE *c = fopen("/data/lpz/config.txt", "r");
-  if (c) { char l[128]; while (fgets(l, sizeof l, c)) if (!strncmp(l, "graficos_nativos=", 17)) v = atoi(l + 17); fclose(c); }
-  return v != 0;
-}
 static void build_res_fix(int pct) {
   float f = pct / 100.0f; uint32_t b; memcpy(&b, &f, 4);
   static const uint8_t tail[13] = {0x89,0x87,0x90,0x00,0x00,0x00, 0x89,0x87,0x94,0x00,0x00,0x00, 0xc3};
   g_res_fix.patch[0] = 0xb8; memcpy(g_res_fix.patch + 1, &b, 4); memcpy(g_res_fix.patch + 5, tail, 13);
 }
-static void apply_fix_group(pid_t pid, const struct fix_site *s, int n, const char *name) {
+static int apply_fix_group(pid_t pid, const struct fix_site *s, int n, const char *name) {
   int orig = 1, done = 1; uint8_t cur[sizeof s->orig];   /* mesmo tamanho dos bytes guardados (antes 10: o de 18 estourava) */
   for (int i = 0; i < n; i++) {
-    if (s[i].len > sizeof cur) { fprintf(g_log, "%s: tamanho invalido\n", name); return; }
-    if (kernel_proc_copyout(pid, BASE + s[i].rva, cur, s[i].len)) { fprintf(g_log, "%s: leitura falhou\n", name); return; }
+    if (s[i].len > sizeof cur) { fprintf(g_log, "%s: tamanho invalido\n", name); return 0; }
+    if (kernel_proc_copyout(pid, BASE + s[i].rva, cur, s[i].len)) { fprintf(g_log, "%s: leitura falhou\n", name); return 0; }
     if (memcmp(cur, s[i].orig, s[i].len)) orig = 0;
     if (memcmp(cur, s[i].patch, s[i].len)) done = 0;
   }
-  if (done) { fprintf(g_log, "%s: ja estava aplicada\n", name); return; }
-  if (!orig) { fprintf(g_log, "%s: bytes diferentes do esperado, nao aplicada\n", name); return; }
-  int rc = 0;
-  for (int i = 0; i < n && !rc; i++) {
-    rc = write_code(pid, BASE + s[i].rva, s[i].patch, s[i].len);
-    if (!rc && (kernel_proc_copyout(pid, BASE + s[i].rva, cur, s[i].len) || memcmp(cur, s[i].patch, s[i].len))) rc = -1;
+  if (done) { fprintf(g_log, "%s: ja estava aplicada\n", name); return 1; }
+  if (!orig) { fprintf(g_log, "%s: bytes diferentes do esperado, nao aplicada\n", name); return 0; }
+  int written = 0;
+  for (int i = 0; i < n; i++) {
+    written = i + 1;
+    if (write_code(pid, BASE + s[i].rva, s[i].patch, s[i].len) ||
+        kernel_proc_copyout(pid, BASE + s[i].rva, cur, s[i].len) ||
+        memcmp(cur, s[i].patch, s[i].len)) goto rollback;
   }
-  fprintf(g_log, "%s: aplicada rc=%d\n", name, rc);
+  fprintf(g_log, "%s: applied and verified\n", name);
+  return 1;
+rollback:
+  while (written) {
+    --written;
+    write_code(pid, BASE + s[written].rva, s[written].orig, s[written].len);
+  }
+  fprintf(g_log, "%s: write failed; group rollback attempted\n", name);
+  return 0;
 }
 int main(void) {
   mkdir("/data/lpz", 0777);
+  rename("/data/lpz/boot3.txt", "/data/lpz/boot3_anterior.txt");   /* keep the last launch's log: this one waits for the next */
   g_log = fopen("/data/lpz/boot3.txt", "w"); if (!g_log) return 1;
   setvbuf(g_log, NULL, _IONBF, 0);
-  fprintf(g_log, "lpz framegen boot3: esperando o GTA VI abrir\n");
+  fprintf(g_log, "lpz framegen boot3 %s: esperando o GTA VI abrir\n", LPZ_VERSION);
+  #ifdef LPZ_HEADLESS
+  #ifdef LPZ_NO_120
+  g_fps.refresh_hz = 60;
+  fprintf(g_log, "LPZ-only: 50%% render scale, native LPZ graphics defaults, stock HDMI timing; fps.txt not read\n");
+  #else
+  #ifdef LPZ_TIMING_ONLY
+  g_fps.fps = 60; g_fps.res_pct = 50;
+  g_fps.refresh_hz = 120;
+  fprintf(g_log, "LPZ visuals: 50%% scale, default graphics and generator, 60 FPS real cap, timer fix, HDMI 120 Hz; fps.txt not read\n");
+  #else
+  g_fps.refresh_hz = 120;
+  fprintf(g_log, "LPZ-only: 50%% render scale, native LPZ graphics defaults, HDMI 120 Hz requested; fps.txt not read\n");
+  #endif
+  #endif
+  #else
+  int fps_file = fps_compat_load(FPS_COMPAT_PATH, &g_fps);
+  if (fps_file != 1) {
+    fprintf(g_log, "fps.txt is missing or has invalid/unsupported settings; game left untouched\n");
+    fclose(g_log); notify("LPZ Framegen: check fps.txt (need 30/60 FPS, 50-67%, 4K)"); return 1;
+  }
+  fprintf(g_log, "fps.txt %s: fps=%u res_pct=%u refresh_hz=%u output_res=%u shadows=%u reflections=%u volumetric=%u bvh=%u motion_blur=%u close_fix=%u\n",
+          fps_file ? "loaded" : "absent, safe defaults", g_fps.fps, g_fps.res_pct,
+          g_fps.refresh_hz, g_fps.output_res, g_fps.low_shadows, g_fps.low_reflections,
+          g_fps.low_volumetric, g_fps.low_bvh, g_fps.motion_blur, g_fps.close_fix);
+  #endif
   if (find_game() > 0) { fprintf(g_log, "o jogo ja esta aberto: feche e rode de novo\n"); fclose(g_log); notify("LPZ Framegen: close GTA VI and run again"); return 1; }
 #ifndef WAIT_FOREVER
   notify("LPZ Framegen: ready. Start GTA VI");
@@ -194,24 +452,58 @@ int main(void) {
   if (pid <= 0) { fprintf(g_log, "o jogo nao abriu em 10 min\n"); fclose(g_log); notify("LPZ Framegen: timed out"); return 1; }
   fprintf(g_log, "pid=%d achado em %ld ms\n", pid, ms_now() - start);
   int r = 0, tries = 0;
+  int idle = 0;
   for (; tries < 5000; tries++) {                       /* ate ~5 s de tentativas */
-    int frozen = !kill(pid, SIGSTOP);
+    /* while the game is still being created (eboot not mapped yet) only LOOK at its memory: stopping and resuming a
+     * process that is still loading, 1000 times a second, is the likeliest cause of the console hanging at game launch.
+     * The process is frozen once, when its code is there and the patch can go in. */
+    uint8_t pr[10];
+    if (kernel_proc_copyout(pid, HEAP_IMM, pr, sizeof pr) || (pr[0] == 0 && pr[5] == 0)) { idle++; usleep(1000); continue; }
+    if (kill(pid, SIGSTOP)) { r = -12; fprintf(g_log, "could not stop target process; refusing patch\n"); break; }
+    usleep(1000);  /* let the stop reach all game threads before changing code */
     r = try_patch(pid);
-    if (frozen) kill(pid, SIGCONT);
+    if (r == 1) {
+      int fixes = 1;
+      #ifdef LPZ_HEADLESS
+      if (!apply_fix_group(pid, CLOSE_FIX, 1, "close_fix")) fixes = 0;
+      if (!apply_fix_group(pid, WEATHER_FIX, 7, "weather_fix")) fixes = 0;
+      if (!apply_fix_group(pid, MB_FIX, 2, "LPZ motion blur off")) fixes = 0;
+      if (!apply_fix_group(pid, GFX_FIX, 3, "LPZ Performance graphics")) fixes = 0;
+      #if defined(LPZ_PERF_EXTRAS) || defined(LPZ_OPT_REFL)
+      if (!apply_fix_group(pid, LOW_REFL_MAP, 1, "low_reflections map")) fixes = 0;
+      #endif
+      #if defined(LPZ_PERF_EXTRAS) || defined(LPZ_OPT_BVH)
+      if (!apply_fix_group(pid, LOW_BVH, 1, "low_bvh")) fixes = 0;
+      #endif
+      build_res_fix(50);
+      #else
+      if (g_fps.close_fix && !apply_fix_group(pid, CLOSE_FIX, 1, "close_fix")) fixes = 0;
+      if (!apply_fix_group(pid, WEATHER_FIX, 7, "weather_fix")) fixes = 0;
+      if (!g_fps.motion_blur && !apply_fix_group(pid, MB_FIX, 2, "motion blur")) fixes = 0;
+      if (g_fps.low_shadows && !apply_fix_group(pid, GFX_FIX, 1, "low_shadows")) fixes = 0;
+      if (g_fps.low_volumetric) {
+        if (!apply_fix_group(pid, GFX_FIX + 1, 2, "low_volumetric graphics")) fixes = 0;
+      }
+      if (g_fps.low_reflections && !apply_fix_group(pid, LOW_REFL_MAP, 1, "low_reflections map")) fixes = 0;
+      if (g_fps.low_bvh && !apply_fix_group(pid, LOW_BVH, 1, "low_bvh")) fixes = 0;
+      build_res_fix((int)g_fps.res_pct);
+      #endif
+      if (!apply_fix_group(pid, &g_res_fix, 1, "res_pct TAA2U")) fixes = 0;
+      if (!fixes) {
+        int undo = write_code(pid, CAVE_HOOK, CAVE_ORIG, sizeof CAVE_ORIG);
+        restore_pool(pid);
+        fprintf(g_log, "optional game patch failed: third-buffer hook disabled rc=%d, pool restored\n", undo);
+        r = -11;
+      }
+    }
+    if (kill(pid, SIGCONT)) fprintf(g_log, "warning: SIGCONT failed (game may have exited)\n");
+    #ifndef LPZ_NO_120
+    if (r == 1 && g_fps.refresh_hz == 120) force120_negotiate(pid);
+    #endif
     if (r != 0) break;
     usleep(1000);
   }
-  fprintf(g_log, "resultado=%d tentativas=%d\n", r, tries);
-  if (r != 0) { int frozen = !kill(pid, SIGSTOP);         /* correcoes do jogo (do desbloqueador) */
-    apply_fix_group(pid, CLOSE_FIX, 1, "close_fix (fechar o jogo)");
-    apply_fix_group(pid, WEATHER_FIX, 7, "weather_fix (clima)");
-    apply_fix_group(pid, MB_FIX, 2, "motion blur");
-    if (read_native_gfx()) fprintf(g_log, "graficos: nativos (sombras e volumetricos como o jogo vem)\n");
-    else apply_fix_group(pid, GFX_FIX, 3, "graficos (sombras, volumetricos)");
-    int pct = read_res_pct(); build_res_fix(pct);
-    fprintf(g_log, "resolucao interna: %d%%\n", pct);
-    apply_fix_group(pid, &g_res_fix, 1, "resolucao interna (TAA2U)");
-    if (frozen) kill(pid, SIGCONT); }
+  fprintf(g_log, "resultado=%d tentativas=%d (sem congelar, esperando o eboot: %d)\n", r, tries, idle);
   fclose(g_log);
   notify(r == 1 ? "LPZ Framegen: third buffer + 128 MB pool ready" : "LPZ Framegen: not applied, see heap.txt");
   return r == 1 ? 0 : 1;
