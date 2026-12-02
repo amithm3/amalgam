@@ -18,6 +18,11 @@
 #include <time.h>
 #include <sys/time.h>
 #include <ps5/kernel.h>
+#ifdef GK_EXIT_GUARD
+#include "../shared/game_exit_guard.h"
+#define kernel_proc_copyin game_exit_guard_copyin
+#define kernel_proc_copyout game_exit_guard_copyout
+#endif
 #include "../shared/fps_compat.h"
 #include "../shared/app_info.h"
 int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
@@ -61,7 +66,7 @@ static int launch(const unsigned char *p, const unsigned char *end) {
   while (p < end) { size_t n = end - p > 65536 ? 65536 : (size_t)(end - p); ssize_t w = write(s, p, n); if (w <= 0) { rc = -4; break; } p += w; }
   close(s); return rc;
 }
-/* estado da rotina do 3o buffer (boot3): 2 = pronto, 3 = jogo em HDR (nada acrescentado; frame gen nao roda em HDR ainda) */
+/* Third display buffer: 2 = ready in either SDR or HDR; 3 = HDR was blocked. */
 static uint32_t third_buffer_state(pid_t pid) {
   uint32_t st = 0; kernel_proc_copyout(pid, BASE + 0xE7C6F80, &st, 4); return st;
 }
@@ -140,14 +145,43 @@ int main(void) {
       if (st == 3) { hdr = 1; break; }
       nap(1);
     }
-    snprintf(line, sizeof line, "ciclo %d: jogo pid=%d 3o buffer=%d hdr=%d", ciclo, pid, ok, hdr); logf2(line);
+    uint8_t display_fmt = 0;
+    if (ok) kernel_proc_copyout(pid, BASE + 0xE7BBA94, &display_fmt, sizeof display_fmt);
+    snprintf(line, sizeof line, "ciclo %d: jogo pid=%d 3o buffer=%d hdr_bloqueado=%d formato=%u (%s)",
+             ciclo, pid, ok, hdr, display_fmt, display_fmt == 24 ? "HDR" : display_fmt == 28 ? "SDR" : "unknown"); logf2(line);
     if (hdr) {
+#ifdef GK_HDR_AUTO
+      notify("gk-lpz: HDR display buffer was rejected; frame generation left off");
+#else
       notify("LPZ Framegen: HDR is not supported yet - turn off HDR in PS5 settings");
+#endif
     } else if (ok) {
       nap(8);                                     /* deixa a abertura assentar */
       if (find_game() == pid) {
+#ifdef GK_HDR_BUFFER_ONLY
+        logf2("HDR buffer-only diagnostic: third buffer registered; GPU generator deliberately not started");
+        notify("gk-lpz HDR buffer-only diagnostic: no generated frames this session");
+#else
+#ifdef GK_HDR_AUTO
+        /* boot3 confirms HDMI 120 Hz and the game divider patch before the
+         * generator can choose SDR or HDR. A 60 Hz fallback stays untouched. */
+        uint32_t ready120 = 0;
+        for (int t = 0; t < 15 && find_game() == pid; t++) {
+          if (!kernel_proc_copyout(pid, BASE + 0xE7C6F80 + 0x28, &ready120, sizeof ready120) &&
+              ready120 == 0x12001200u) break;
+          nap(1);
+        }
+        if (ready120 != 0x12001200u) {
+          logf2("120 Hz was not confirmed; frame generation left off in this game session");
+          notify("gk-lpz: 120 Hz could not be confirmed; frame generation left off");
+        } else {
+#endif
         r = launch(elf_mihawk, elf_mihawk_end);
         snprintf(line, sizeof line, "ciclo %d: frame gen disparada rc=%d", ciclo, r); logf2(line);
+#ifdef GK_HDR_AUTO
+        }
+#endif
+#endif
       }
     } else {
       notify("LPZ Framegen: third buffer missing, frame generation not started");
@@ -155,6 +189,10 @@ int main(void) {
     /* 3. espera o jogo fechar */
     while (find_game() == pid) nap(2);
     snprintf(line, sizeof line, "ciclo %d: jogo fechou", ciclo); logf2(line);
+#ifdef GK_ONE_SESSION
+    logf2("one-session trial: no new boot3 or injector until a cold reboot");
+    for (;;) nap(10);  /* keep auto.pid fresh, preventing a second launcher */
+#endif
     nap(2);
   }
   return 0;
