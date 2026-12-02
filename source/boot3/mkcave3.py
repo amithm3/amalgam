@@ -1,11 +1,14 @@
 """LPZ boot3 - rotina que substitui a chamada do jogo a sceVideoOutRegisterBuffers2 (0x851e0d5): 3o buffer de tela.
 Na 1a vez: se o jogo esta em HDR (byte de formato 24 em 0xE7BBA94, o mesmo que o jogo le logo antes do registro),
-NAO acrescenta nada (estado 3) - o jogo fica como sem o LPZ (em HDR a frame gen nao funciona ainda, e o 3o buffer
-junto dos buffers de 10 bits travou o console ao fechar o jogo). Em SDR: aloca e mapeia um buffer 4K (32 MiB), poe
+o bit 0 em STATE+0x24 autoriza um terceiro buffer do mesmo formato 10-bit do jogo (HDR experimental).
+Sem o bit, HDR continua bloqueado. Em SDR: aloca e mapeia um buffer 4K (32 MiB), poe
 na tabela do jogo logo apos os dele e registra count+1. Se o jogo registrar os seus buffers de novo, reusa o buffer
 existente e acrescenta-o de novo; nao aloca outro. Depois segue para o stub original.
 Estado (CAVE_STATE): +0 estado (2 = pronto, 3 = HDR: nada feito), +4 indice do 3o, +8 va, +0x10 phys, +0x18 rc alloc,
-+0x1c rc map, +0x20 count original, +0x30 registros extras, +0x34 re-adicoes. Monta com o clang (sintaxe Intel);
++0x1c rc map, +0x20 count original, +0x24 HDR autorizado, +0x28 confirmacao 120 Hz do boot3,
++0x2c formato no registro (24/28),
++0x30 registros extras, +0x34 re-adicoes, +0x38 tipo da memoria (11 SDR / 12 HDR inicial).
+Monta com o clang (sintaxe Intel);
 enderecos absolutos (eboot em 0x400000)."""
 import os, subprocess, tempfile
 B = 0x400000
@@ -35,8 +38,11 @@ jne done
 mov dword ptr [rax + 0x20], r8d
 movabs rcx, {FMT:#x}
 movzx ecx, byte ptr [rcx]
+mov dword ptr [rax + 0x2c], ecx
 cmp ecx, 24
 jne sdr
+test byte ptr [rax + 0x24], 1
+jnz sdr
 mov dword ptr [rax], 3
 jmp done
 sdr:
@@ -47,7 +53,14 @@ xor edi, edi
 mov rsi, rax
 mov edx, 0x2000000
 mov ecx, 0x200000
+movabs r8, {STATE:#x}
+cmp dword ptr [r8 + 0x2c], 24
 mov r8d, 11
+jne alloc
+mov r8d, 12
+alloc:
+movabs rax, {STATE:#x}
+mov dword ptr [rax + 0x38], r8d
 lea r9, [rsp]
 movabs rax, {ALLOC:#x}
 call rax
@@ -89,7 +102,10 @@ inc dword ptr [rax + 0x30]
 movabs rcx, {FMT:#x}
 movzx ecx, byte ptr [rcx]
 cmp ecx, 24
-je done
+jne readd_ok
+cmp dword ptr [rax + 0x38], 12
+jne done
+readd_ok:
 cmp dword ptr [rbp - 0x18], 0
 jne done
 mov r8d, dword ptr [rbp - 0x28]
@@ -97,6 +113,7 @@ cmp r8d, dword ptr [rax + 0x20]
 jne done
 cmp r8d, dword ptr [rax + 4]
 jne done
+mov dword ptr [rax + 0x2c], ecx
 mov rcx, qword ptr [rbp - 0x20]
 shl r8, 5
 add rcx, r8

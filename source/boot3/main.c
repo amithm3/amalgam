@@ -20,8 +20,16 @@
 #include <unistd.h>
 #include <time.h>
 #include <ps5/kernel.h>
+#ifdef GK_EXIT_GUARD
+#include "../shared/game_exit_guard.h"
+#define kernel_proc_copyin game_exit_guard_copyin
+#define kernel_proc_copyout game_exit_guard_copyout
+#endif
 #include "../shared/fps_compat.h"
 #include "../shared/app_info.h"
+#if defined(GK_HDR_AUTO) && (!defined(LPZ_HEADLESS) || !defined(LPZ_TIMING_ONLY) || defined(LPZ_NO_120))
+#error GK_HDR_AUTO requires the tested headless 120 Hz timing profile
+#endif
 #ifndef LPZ_NO_120
 #include "force120.h"
 #endif
@@ -295,7 +303,7 @@ static int try_patch(pid_t pid) {
     uint64_t v = 0; kernel_proc_copyout(pid, BASE + POOL_RVAS[i], &v, 8);
     if (v != POOL_STOCK) { fprintf(g_log, "pool: local %d diferente (%#lx)\n", i, v); return -7; }
   }
-  int pool_written = 0, hook_attempted = 0, fail = -3;
+  int pool_written = 0, hook_attempted = 0, hdr_option_written = 0, fail = -3;
   for (int i = 0; i < 10; i++) {
     uint64_t v = 0; pool_written = i + 1;
     if (write_code(pid, BASE + POOL_RVAS[i], &POOL_NEW, 8) ||
@@ -308,6 +316,16 @@ static int try_patch(pid_t pid) {
   if (write_code(pid, CAVE_ADDR, CAVE_CODE, sizeof CAVE_CODE)) goto rollback;
   { uint8_t chk[sizeof CAVE_CODE];
     if (kernel_proc_copyout(pid, CAVE_ADDR, chk, sizeof chk) || memcmp(chk, CAVE_CODE, sizeof chk)) goto rollback; }
+#ifdef GK_HDR_AUTO
+  /* The cave reads this bit only when GTA VI registers its display buffers,
+   * after VideoOut has selected SDR (28) or HDR (24). Stage it before making
+   * the cave reachable. The separate v0.6 build leaves the record at zero. */
+  { const uint32_t allow_hdr = 1; uint32_t readback = 0;
+    if (kernel_proc_copyin(pid, &allow_hdr, CAVE_STATE + 0x24, sizeof allow_hdr)) goto rollback;
+    hdr_option_written = 1;
+    if (kernel_proc_copyout(pid, CAVE_STATE + 0x24, &readback, sizeof readback) || readback != allow_hdr) goto rollback;
+    fprintf(g_log, "HDR auto: third buffer enabled for either display format (28 SDR / 24 HDR)\n"); }
+#endif
   hook_attempted = 1;
   if (write_code(pid, CAVE_HOOK, CAVE_CALL, 5) ||
       kernel_proc_copyout(pid, CAVE_HOOK, h, sizeof h) || memcmp(h, CAVE_CALL, sizeof h)) goto rollback;
@@ -327,6 +345,7 @@ static int try_patch(pid_t pid) {
   return 1;
 rollback:
   if (hook_attempted) write_code(pid, CAVE_HOOK, CAVE_ORIG, sizeof CAVE_ORIG);
+  if (hdr_option_written) { const uint32_t zero = 0; kernel_proc_copyin(pid, &zero, CAVE_STATE + 0x24, sizeof zero); }
   while (pool_written) write_code(pid, BASE + POOL_RVAS[--pool_written], &POOL_STOCK, 8);
   fprintf(g_log, "boot3: failure %d; hook/pool rollback attempted\n", fail);
   return fail;
@@ -491,6 +510,10 @@ int main(void) {
       if (!apply_fix_group(pid, &g_res_fix, 1, "res_pct TAA2U")) fixes = 0;
       if (!fixes) {
         int undo = write_code(pid, CAVE_HOOK, CAVE_ORIG, sizeof CAVE_ORIG);
+#ifdef GK_HDR_AUTO
+        const uint32_t zero = 0;
+        kernel_proc_copyin(pid, &zero, CAVE_STATE + 0x24, sizeof zero);
+#endif
         restore_pool(pid);
         fprintf(g_log, "optional game patch failed: third-buffer hook disabled rc=%d, pool restored\n", undo);
         r = -11;
@@ -498,13 +521,27 @@ int main(void) {
     }
     if (kill(pid, SIGCONT)) fprintf(g_log, "warning: SIGCONT failed (game may have exited)\n");
     #ifndef LPZ_NO_120
-    if (r == 1 && g_fps.refresh_hz == 120) force120_negotiate(pid);
+    if (r == 1 && g_fps.refresh_hz == 120) {
+      int ready120 = force120_negotiate(pid);
+#ifdef GK_HDR_AUTO
+      /* The launcher waits for this marker before starting either GPU path.
+       * It means both HDMI negotiation and the six game dividers succeeded. */
+      if (ready120) {
+        const uint32_t ready = 0x12001200u; uint32_t check = 0;
+        if (kernel_proc_copyin(pid, &ready, CAVE_STATE + 0x28, sizeof ready) ||
+            kernel_proc_copyout(pid, CAVE_STATE + 0x28, &check, sizeof check) || check != ready)
+          fprintf(g_log, "HDR auto: 120 Hz ready marker write/readback failed; framegen will stay off\n");
+      }
+#endif
+    }
     #endif
     if (r != 0) break;
     usleep(1000);
   }
   fprintf(g_log, "resultado=%d tentativas=%d (sem congelar, esperando o eboot: %d)\n", r, tries, idle);
   fclose(g_log);
+#ifndef GK_BOOT3_NO_FINAL_NOTIFY
   notify(r == 1 ? "LPZ Framegen: third buffer + 128 MB pool ready" : "LPZ Framegen: not applied, see heap.txt");
+#endif
   return r == 1 ? 0 : 1;
 }
