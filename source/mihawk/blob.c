@@ -19,13 +19,15 @@ typedef int (*fn_rate_t)(int, int);
 typedef int (*fn_fstat_t)(int, uint64_t *);
 typedef int (*fn_usleep_t)(unsigned);
 typedef int (*fn_padread_t)(int, uint8_t *);
+typedef int (*fn_unregister_t)(int, int);
+typedef int (*fn_flip_pending_t)(int);
 typedef int (*fn_grow_t)(void *, uint32_t, void *);   /* rotina do jogo para lista cheia: (lista, palavras, contexto) */
 struct agc_cb { uint32_t *bottom, *top, *up, *down; };
 
 static __attribute__((noinline)) void mh_setup(struct mh_state *s) {
   s->stage = 1;
   s->fmt = *(volatile uint8_t *)MH_FMT_ADDR;
-  if (s->fmt != 28) { s->stage = -4; return; }   /* so SDR (28). HDR (24): buffers e texturas do jogo mudam (ainda nao suportado) */
+  if (s->fmt != 28 && s->fmt != 24) { s->stage = -4; return; }   /* 28 SDR or 24 HDR (10-bit display buffers) */
   uint64_t pool = ((fn_dmsize_t)s->fn_dmsize)();
   int64_t phys = 0;
   s->rc_alloc = ((fn_alloc_t)s->fn_alloc)(0, (int64_t)pool, s->size, 0x200000, 12, &phys);
@@ -121,7 +123,39 @@ static __attribute__((noinline)) void mh_teardown(struct mh_state *s) {
   s->stage = 9;
 }
 
+#ifdef GK_CLOSE_DRAIN
+/* Interpose the game's own buffer-unregister import. Stop new generated work
+ * before the game unregisters the set that contains our third buffer. Keep
+ * the wait bounded; a stuck VideoOut must not trap the game's close thread. */
+__attribute__((section(".text.close")))
+int mh_unregister(int handle, int start_index) {
+  struct mh_state *s = (struct mh_state *)MH_STATE_ADDR;
+  if (!s->fn_unregister) return -1;
+  if (s->magic == MH_MAGIC && start_index == 0) {
+    s->close_seen = 1;
+    __atomic_store_n(&s->req_stop, 1, __ATOMIC_RELEASE);
+    s->close_calls++;
+    unsigned i;
+    for (i = 0; i < 500 && __atomic_load_n(&s->flip_active, __ATOMIC_ACQUIRE); ++i)
+      ((fn_usleep_t)s->fn_usleep)(1000);
+    if (i == 500) s->close_drain_result = 1;
+    if (!s->close_drain_result) {
+      int pending = 1;
+      for (i = 0; i < 1000; ++i) {
+        pending = ((fn_flip_pending_t)s->fn_flip_pending)(handle);
+        if (pending <= 0) break;
+        ((fn_usleep_t)s->fn_usleep)(1000);
+      }
+      if (pending < 0) s->close_drain_result = 3;
+      else if (pending > 0) s->close_drain_result = 2;
+    }
+  }
+  return ((fn_unregister_t)s->fn_unregister)(handle, start_index);
+}
+#endif
+
 /* scePadReadState do jogo: guarda os botoes; com o menu aberto o jogo recebe o controle parado */
+#if !defined(GK_CLOSE_DRAIN) || !defined(LPZ_HEADLESS)
 __attribute__((section(".text.pad")))
 int mh_pad(int handle, uint8_t *data) {
   struct mh_state *s = (struct mh_state *)MH_STATE_ADDR;
@@ -139,11 +173,34 @@ int mh_pad(int handle, uint8_t *data) {
   }
   return rc;
 }
+#endif
 __attribute__((section(".text.entry")))
 void *mh_flip(void *dcb, int handle, int idx, unsigned mode, int64_t arg) {
   struct mh_state *s = (struct mh_state *)MH_STATE_ADDR;
   s->calls++;
-  if (s->magic == MH_MAGIC) {
+  if (s->magic == MH_MAGIC
+#ifdef GK_FOCUS_PAUSE
+      && !__atomic_load_n(&s->focus_pause, __ATOMIC_ACQUIRE)
+#endif
+     ) {
+#ifdef GK_CLOSE_DRAIN
+    __atomic_fetch_add(&s->flip_active, 1, __ATOMIC_ACQ_REL);
+#endif
+#ifdef GK_HDR_AUTO
+    /* A display-mode switch can unregister and replace both display buffers.
+     * Stop before submitting a list that still points at the old allocation.
+     * This is intentionally one-way for the rest of this game session. */
+    if (s->stage == 5 && !s->req_stop &&
+        (*(volatile uint32_t *)(0x400000ULL + 0xE3BDD40) != 0 ||
+         *(volatile uint64_t *)(0x400000ULL + 0xE3BEE20) != s->display_buf0 ||
+         *(volatile uint64_t *)(0x400000ULL + 0xE3BEE40) != s->display_buf1 ||
+         *(volatile uint32_t *)(MH_CAVE_STATE + 0x30) != s->display_reg_count ||
+         *(volatile uint32_t *)MH_CAVE_STATE != 2 ||
+         *(volatile uint8_t *)MH_FMT_ADDR != s->fmt)) {
+      s->display_reset_trip = 1;
+      s->req_stop = 1;
+    }
+#endif
     if (s->stage == 0) mh_setup(s);
     else if (s->stage == 3 && s->copy_seq != s->copy_done) mh_copy(s);
     else if (s->stage == 5 && !s->req_stop) {
@@ -196,8 +253,16 @@ void *mh_flip(void *dcb, int handle, int idx, unsigned mode, int64_t arg) {
       }
     } else if (s->req_stop && (s->stage == 3 || s->stage == 5 || s->stage == 6 || s->stage == -3)) {
       if (s->rate_mode == 1 && s->fn_fliprate) { s->rc_rate_back = ((fn_rate_t)s->fn_fliprate)(handle, 1); s->rate_mode = 2; }   /* volta a 30 Hz */
-      if (++s->after_stop >= 8) mh_teardown(s);
+      if (++s->after_stop >= 8
+#ifdef GK_CLOSE_DRAIN
+          && !s->close_seen
+#endif
+         ) mh_teardown(s);
     }
   }
-  return ((fn_setflip_t)s->fn_setflip)(dcb, handle, idx, mode, arg);
+  void *result = ((fn_setflip_t)s->fn_setflip)(dcb, handle, idx, mode, arg);
+#ifdef GK_CLOSE_DRAIN
+  if (s->magic == MH_MAGIC) __atomic_fetch_sub(&s->flip_active, 1, __ATOMIC_ACQ_REL);
+#endif
+  return result;
 }

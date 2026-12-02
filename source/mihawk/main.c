@@ -16,12 +16,89 @@
 #include <unistd.h>
 #include <time.h>
 #include <ps5/kernel.h>
+#ifdef GK_EXIT_GUARD
+#define GK_EXIT_GUARD_SUSPEND
+#include "../shared/game_exit_guard.h"
+#define kernel_proc_copyin game_exit_guard_copyin
+#define kernel_proc_copyout game_exit_guard_copyout
+#endif
 #include "../shared/app_info.h"
 #include "state.h"
 #include "pipe.h"
 #include "blob_bin.h"
 #include "blob_off.h"
 #include "font_bin.h"
+#ifdef GK_FOCUS_PAUSE
+#include "focus_log.h"
+int sceLncUtilGetAppIdOfRunningBigApp(void);
+struct focus_watch { char *buf; size_t cap; uint32_t appid, last_focus; int paused;
+#ifdef GK_FOCUS_KEEP_LAST
+  int history_rotated;
+#endif
+};
+static int focus_watch_read(struct focus_watch *w, uint32_t *focus) {
+  size_t n = w->cap;
+  if (sysctlbyname("kern.msgbuf", w->buf, &n, NULL, 0) || n > w->cap) return -1;
+  return focus_last_controller(w->buf, n, focus) ? 1 : 0;
+}
+static int focus_watch_init(struct focus_watch *w, FILE *f) {
+  memset(w, 0, sizeof *w);
+  int id = sceLncUtilGetAppIdOfRunningBigApp();
+  size_t n = 0;
+  if (id <= 0 || id == -1 || sysctlbyname("kern.msgbuf", NULL, &n, NULL, 0) ||
+      n < 1024 || n > 1024 * 1024) {
+    fprintf(f, "focus preflight unavailable: game appid=%#x msgbuf=%zu\n", id, n);
+    return 0;
+  }
+  w->appid = (uint32_t)id;
+  w->cap = n;
+  w->buf = malloc(n);
+  uint32_t focus = 0;
+  int rc = w->buf ? focus_watch_read(w, &focus) : -1;
+  fprintf(f, "focus preflight: game appid=%#x focus=%#x msgbuf=%zu read=%d\n",
+          w->appid, focus, n, rc);
+  if (rc != 1 || focus != w->appid) { free(w->buf); w->buf = NULL; return 0; }
+  w->last_focus = focus;
+  return 1;
+}
+static void focus_watch_tick(struct focus_watch *w, pid_t pid, FILE *f) {
+  uint32_t focus = 0;
+  int rc = focus_watch_read(w, &focus);
+#ifdef GK_FOCUS_KEEP_LAST
+  /* kern.msgbuf is a bounded ring. A busy game can evict its previous focus
+   * line without any change of focus. Retain the last confirmed state until
+   * a new positive focus event arrives; only a failed sysctl forces pause. */
+  if (rc == 0) {
+    if (!w->history_rotated) {
+      fprintf(f, "focus history rotated: keeping last confirmed focus=%#x pause=%d\n",
+              w->last_focus, w->paused);
+      fflush(f); fsync(fileno(f));
+      w->history_rotated = 1;
+    }
+    return;
+  }
+  if (rc == 1) w->history_rotated = 0;
+#endif
+  int pause = rc != 1 || focus != w->appid;
+  if (pause != w->paused) {
+    uint32_t value = (uint32_t)pause;
+    int wr = kernel_proc_copyin(pid, &value,
+        MH_STATE_ADDR + __builtin_offsetof(struct mh_state, focus_pause), sizeof value);
+    fprintf(f, "focus transition: game=%#x focus=%#x read=%d pause=%d write=%d\n",
+            w->appid, focus, rc, pause, wr);
+    fflush(f); fsync(fileno(f));
+    if (!wr) w->paused = pause;
+  }
+#ifdef GK_FOCUS_KEEP_LAST
+  if (rc == 1) w->last_focus = focus;
+#else
+  w->last_focus = focus;
+#endif
+}
+#endif
+#if defined(GK_HDR_AUTO) && (!defined(LPZ_HEADLESS) || !defined(LPZ_NO_GUARD))
+#error GK_HDR_AUTO requires the tested headless MihawkGen without Guard profile
+#endif
 #ifndef MODE
 #define MODE 1
 #endif
@@ -130,6 +207,7 @@ rollback:
 
 /* ---------------------------------------------------------------- descritores GFX10 */
 static uint64_t g_va, g_game[2], g_gen;
+static int g_hdr;
 static uint32_t g_disp_fmt = 56;   /* buffers de tela: 56 = 8_8_8_8 (SDR, formato 28 do jogo); 50 = 2_10_10_10 (HDR, formato 24) */   /* g_gen: 3o buffer de tela (boot3) */
 static uint64_t img_addr(int i) { return g_va + MP_OFF_IMAGES + MP_IMAGES[i].off; }
 static void tdesc(uint32_t *d, uint64_t addr, uint32_t w, uint32_t h, uint32_t layers, uint32_t fmt, uint32_t sw) {
@@ -147,7 +225,11 @@ static void image_desc(uint32_t *d, int img, int k) {
     tdesc(d, g_gen, 3840, 2160, 1, g_disp_fmt, 27);
   } else {
     const struct mp_image *im = &MP_IMAGES[img];
-    tdesc(d, img_addr(img), im->w, im->h, im->layers, im->fmt, 0);
+    /* These colour intermediates hold display-encoded pixels. In HDR they
+     * use the game's 2:10:10:10 format; raw diagnostic snapshots stay RGBA8. */
+    uint32_t fmt = im->fmt;
+    if (g_hdr && fmt == 56 && img != MP_IMG_SNAP0 && img != MP_IMG_SNAP1) fmt = g_disp_fmt;
+    tdesc(d, img_addr(img), im->w, im->h, im->layers, fmt, 0);
   }
 }
 /* tabela de um passe: S = 0x60 (T# em +0, S# em +0x50), I = 0x20, B = 0x10 */
@@ -597,6 +679,67 @@ static int ext_scan(pid_t pid, FILE *f) {
                   fprintf(f, "  outra candidata a profundidade: %#lx\n", g_ext_addr[6]); }
   return best[0] >= 0 || best[1] >= 0;
 }
+#ifdef GK_HDR_AUTO
+/* MihawkGen does not consume game vectors, so upstream's vector-mode loading
+ * hold never runs here. Reuse its gameplay readiness test before selecting an
+ * HDR/SDR pipeline. The splash screen can change the registered format several
+ * times even when HDMI itself stays in HDR mode. */
+struct display_id {
+  uint64_t buf0, buf1;
+  uint32_t registrations, readded, memory_type, registered_fmt;
+  uint8_t fmt;
+};
+static int display_id_read(pid_t pid, struct display_id *id) {
+  uint32_t cave[15] = {0}, reset = 0;
+  if (kernel_proc_copyout(pid, MH_CAVE_STATE, cave, sizeof cave) ||
+      kernel_proc_copyout(pid, BASE + 0xE3BDD40u, &reset, sizeof reset) ||
+      kernel_proc_copyout(pid, MH_FMT_ADDR, &id->fmt, sizeof id->fmt) ||
+      kernel_proc_copyout(pid, BASE + 0xE3BEE20u, &id->buf0, sizeof id->buf0) ||
+      kernel_proc_copyout(pid, BASE + 0xE3BEE40u, &id->buf1, sizeof id->buf1)) return 0;
+  id->registrations = cave[12]; id->readded = cave[13];
+  id->memory_type = cave[14]; id->registered_fmt = cave[11];
+  return cave[0] == 2 && cave[1] == 2 && cave[8] == 2 &&
+         (id->fmt == 24 || id->fmt == 28) && id->registered_fmt == id->fmt &&
+         id->registrations == id->readded && !reset && id->buf0 && id->buf1 &&
+         (id->fmt != 24 || id->memory_type == 12);
+}
+static int display_id_equal(const struct display_id *a, const struct display_id *b) {
+  return a->buf0 == b->buf0 && a->buf1 == b->buf1 &&
+         a->registrations == b->registrations && a->readded == b->readded &&
+         a->memory_type == b->memory_type && a->registered_fmt == b->registered_fmt &&
+         a->fmt == b->fmt;
+}
+static int wait_gameplay_display(pid_t pid, FILE *f) {
+  time_t deadline = time(NULL) + 300;
+  notify("gk-lpz: waiting for gameplay frames and display mode");
+  while (time(NULL) < deadline && find_game() == pid) {
+    /* These reference counts are LPZ's existing loading-screen criterion. A
+     * fixed delay alone can expire during the game's HDR splash transitions. */
+    if (!ext_scan(pid, f) || !ext_ready()) {
+      fprintf(f, "gameplay wait: vectors=%u depth=%u; waiting\n", g_ext_cnt[0], g_ext_cnt[1]);
+      sleep(5); continue;
+    }
+    struct display_id first = {0}, now = {0};
+    int stable = 1;
+    for (int i = 0; i < 32; i++) {
+      if (find_game() != pid || !display_id_read(pid, &now)) { stable = 0; break; }
+      if (i == 0) first = now;
+      else if (!display_id_equal(&first, &now)) { stable = 0; break; }
+      usleep(250000);
+    }
+    if (stable && ext_scan(pid, f) && ext_ready() &&
+        display_id_read(pid, &now) && display_id_equal(&first, &now)) {
+      fprintf(f, "gameplay display settled: fmt=%u memory_type=%u registrations=%u vectors=%u depth=%u\n",
+              now.fmt, now.memory_type, now.registrations, g_ext_cnt[0], g_ext_cnt[1]);
+      return 1;
+    }
+    fprintf(f, "gameplay display changed or vectors not ready; retrying\n");
+    sleep(2);
+  }
+  fprintf(f, "gameplay display did not settle within startup window; frame generation left off\n");
+  return 0;
+}
+#endif
 /* refaz as tabelas de descritores e as listas (depois de achar as texturas do jogo) */
 static int lsfg_rebuild(pid_t pid, FILE *f, struct mh_state *s) {
   uint64_t tbl_bytes = 2ULL * LP_NVAR * g_lp->npasses * (uint64_t)g_lp->table_sz;
@@ -742,9 +885,19 @@ int main(void) {
     settings_save();
     #endif
     g_guard_msg = bad;
+#ifdef GK_HDR_AUTO
+    notify("gk-lpz: previous game session ended during setup; using MihawkGen without Guard");
+#else
     notify(g_set.modo == 7 ? "LPZ Framegen: the last mode crashed the game - switched back to Balanced (MihawkGen + Guard)"
                            : "LPZ Framegen: MihawkGen + Guard crashed the game - switched to MihawkGen (no Guard)");
+#endif
   }
+#ifdef GK_HDR_AUTO
+  /* This fork's tested profile is MihawkGen without Guard. Keep it on both
+   * display formats, including after an old mode crash marker. HDR game
+   * motion vectors are unreliable in upstream's current implementation. */
+  g_set.modo = 0; g_set.preset = PRESET_CUSTOM; g_modo_saved = 0;
+#endif
 #ifdef BLIND_AB
   /* blind A/B (dev builds): each game session runs Balanced (A) or Game vectors (B) at random; only this log says which.
    * Not saved to the config; teste_cego=0 turns it off; skipped after a crash (the guard above already chose the mode) */
@@ -780,15 +933,69 @@ int main(void) {
   s.fn_fliprate = MODE == 2 ? sym(pid, "libSceVideoOut.sprx", "sceVideoOutSetFlipRate") : 0;
   s.fn_flipstatus = sym(pid, "libSceVideoOut.sprx", "sceVideoOutGetFlipStatus");
   s.fn_usleep = sym(pid, "libkernel.sprx", "sceKernelUsleep");
+#ifdef GK_CLOSE_DRAIN
+  s.fn_unregister = sym(pid, "libSceVideoOut.sprx", "sceVideoOutUnregisterBuffers");
+  s.fn_flip_pending = sym(pid, "libSceVideoOut.sprx", "sceVideoOutIsFlipPending");
+  /* The exact-title import slot must still point at Sony's implementation.
+   * Do not overwrite an unknown patch or an unresolved lazy-binding stub. */
+  uint64_t unreg_got = kernel_proc_getlong(pid, MH_UNREG_GOT);
+  if (!s.fn_unregister || !s.fn_flip_pending || !s.fn_usleep ||
+      unreg_got != s.fn_unregister) {
+    fprintf(f, "close drain unavailable: unregister=%#lx pending=%#lx usleep=%#lx got=%#lx; refusing GPU injection\n",
+            s.fn_unregister, s.fn_flip_pending, s.fn_usleep, unreg_got);
+    fclose(f); return 1;
+  }
+#endif
   s.fila_max = g_set.fila; s.fg_on = g_set.fg;
   s.mask_c1 = COMBOS[g_set.c_menu].mask; s.mask_c2 = COMBOS[g_set.c_fg].mask;
   for (int i = 0; i < 2; i++) g_game[i] = kernel_proc_getlong(pid, BASE + 0xE3BEE20 + i * 32);
-  uint32_t gst[14]; kernel_proc_copyout(pid, MH_CAVE_STATE, gst, sizeof gst);
+  uint32_t gst[15];
+  if (kernel_proc_copyout(pid, MH_CAVE_STATE, gst, sizeof gst)) {
+    fprintf(f, "third-buffer record could not be read; refusing frame generation\n"); fclose(f); return 1;
+  }
   g_gen = *(uint64_t *)&gst[2]; s.gen_idx = (int32_t)gst[1];
+#ifdef GK_HDR_AUTO
+  if (gst[0] != 2 || !g_gen || !wait_gameplay_display(pid, f)) {
+    fprintf(f, "third buffer or gameplay display not ready; frame generation left off\n");
+    fclose(f); return 1;
+  }
+  /* The splash may have replaced the registration while the gate waited.
+   * Capture only the final game buffers and third-buffer state. */
+  for (int i = 0; i < 2; i++) g_game[i] = kernel_proc_getlong(pid, BASE + 0xE3BEE20 + i * 32);
+  if (kernel_proc_copyout(pid, MH_CAVE_STATE, gst, sizeof gst)) {
+    fprintf(f, "third-buffer record changed while gameplay gate finished\n"); fclose(f); return 1;
+  }
+  g_gen = *(uint64_t *)&gst[2]; s.gen_idx = (int32_t)gst[1];
+#endif
+  s.display_buf0 = g_game[0]; s.display_buf1 = g_game[1]; s.display_reg_count = gst[12];
   fprintf(f, "3o buffer: estado=%u indice=%u va=%#lx; buffers nossos=%u (4o: indice %u, va %#lx)\n", gst[0], gst[1], g_gen,
           gst[9], gst[9] == 2 ? gst[1] + 1 : 0, gst[9] == 2 ? g_gen + 0x2000000 : 0);
-  fprintf(f, "3o buffer: registros extras=%u readicionado=%u\n", gst[12], gst[13]);
+  fprintf(f, "3o buffer: registros extras=%u readicionado=%u tipo=%u formato registrado=%u\n",
+          gst[12], gst[13], gst[14], gst[11]);
   if (gst[0] != 2 || !g_gen) { fclose(f); notify("LPZ Framegen: start the game with lpz_boot3 loaded"); return 1; }
+#ifdef GK_HDR_AUTO
+  /* Startup can re-register the buffers while HDR mode settles. Only use the
+   * most recent registration, and never use a type-11 buffer for HDR output. */
+  { uint8_t fmt = 0; uint32_t reset = 0;
+    if (kernel_proc_copyout(pid, MH_FMT_ADDR, &fmt, sizeof fmt) ||
+        kernel_proc_copyout(pid, BASE + 0xE3BDD40u, &reset, sizeof reset) ||
+        (fmt != 24 && fmt != 28) || reset || gst[11] != fmt ||
+        gst[12] != gst[13] || gst[1] != 2 || gst[8] != 2 ||
+        (fmt == 24 && gst[14] != 12)) {
+      fprintf(f, "display registration unsafe before injection: fmt=%u registered_fmt=%u reset=%u registrations=%u readded=%u index=%u count=%u memory_type=%u\n",
+              fmt, gst[11], reset, gst[12], gst[13], gst[1], gst[8], gst[14]); fclose(f); return 1;
+    }
+  }
+#endif
+#ifdef GK_FOCUS_PAUSE
+  struct focus_watch focus_watch;
+  /* A readable, game-focused Shell log is required before touching the GPU.
+   * This leaves the published v0.6 and earlier trial binaries unchanged. */
+  if (!focus_watch_init(&focus_watch, f)) {
+    fprintf(f, "focus preflight failed; refusing frame generation\n");
+    fclose(f); return 1;
+  }
+#endif
   #if !defined(LPZ_HEADLESS) || defined(LPZ_TIMING_ONLY)
   if (!apply_live_fps(pid, f)) {
     fclose(f); notify("LPZ Framegen: live FPS setup failed; see mihawk.txt"); return 1;
@@ -811,6 +1018,10 @@ int main(void) {
    * Another game patch living there would be overwritten and the game would crash (LPZ PR #12) */
   { static uint8_t was[sizeof BLOB], st[0xF00];   /* only the bytes we write: VI-Patch keeps code at 0x936B880, inside MH_BLOB_MAX but past our routine */ int used = 0;
     _Static_assert(sizeof BLOB <= MH_BLOB_MAX, "blob too large for the free code area");
+#ifdef GK_CLOSE_DRAIN
+    _Static_assert(sizeof BLOB <= 0x936B880ULL - MH_BLOB_ADDR,
+                   "close hook overlaps VI-Patch's code cave");
+#endif
     if (kernel_proc_copyout(pid, MH_BLOB_ADDR, was, sizeof was) || kernel_proc_copyout(pid, MH_STATE_ADDR, st, sizeof st)) { fprintf(f, "falha leitura (area livre)\n"); fclose(f); return 1; }
     if (memcmp(was, BLOB, 20)) for (size_t j = 0; j < sizeof was; j++) used |= was[j];            /* not our routine */
     if (*(uint64_t *)st != MH_MAGIC) for (size_t j = 0; j < sizeof st; j++) used |= st[j];       /* not our state */
@@ -822,9 +1033,29 @@ int main(void) {
   uint8_t chk[16]; kernel_proc_copyout(pid, MH_BLOB_ADDR, chk, 16);
   if (rc || memcmp(chk, BLOB, 16)) { fprintf(f, "falha blob\n"); fclose(f); notify("LPZ Framegen: injection failed"); return 1; }
   uint64_t magic = MH_MAGIC; kernel_proc_copyin(pid, &magic, MH_STATE_ADDR, 8);
+#ifdef GK_CLOSE_DRAIN
+  /* The close hook is active before the generated-frame flip hook. Restore
+   * it if the latter cannot be installed; the game then closes normally. */
+  uint64_t close_mine = MH_BLOB_ADDR + BLOB_CLOSE_OFF, close_check = 0;
+  int close_rc = write_code(pid, MH_UNREG_GOT, &close_mine, sizeof close_mine);
+  if (!close_rc) close_rc = kernel_proc_copyout(pid, MH_UNREG_GOT, &close_check, sizeof close_check);
+  if (close_rc || close_check != close_mine) {
+    write_code(pid, MH_UNREG_GOT, &unreg_got, sizeof unreg_got);
+    fprintf(f, "close drain hook failed rc=%d readback=%#lx; refusing GPU injection\n", close_rc, close_check);
+    fclose(f); return 1;
+  }
+  fprintf(f, "close drain hook armed: unregister GOT %#lx -> %#lx\n", (uint64_t)MH_UNREG_GOT, close_mine);
+#endif
   int32_t rel = (int32_t)(MH_BLOB_ADDR - (HOOK + 5));
   uint8_t mine[5] = {0xe8}; memcpy(mine + 1, &rel, 4);
   rc = write_code(pid, HOOK, mine, 5); fprintf(f, "gancho rc=%d\n", rc);
+#ifdef GK_CLOSE_DRAIN
+  if (rc) {
+    write_code(pid, MH_UNREG_GOT, &unreg_got, sizeof unreg_got);
+    fprintf(f, "flip hook failed; close drain hook rollback attempted\n");
+    fclose(f); return 1;
+  }
+#endif
   /* In the headless build there is no menu or shortcut, so leave the game's
    * pad-read import untouched. */
   #ifndef LPZ_HEADLESS
@@ -847,11 +1078,12 @@ int main(void) {
     fclose(f); notify("LPZ Framegen: the game closed while frame generation was starting"); return 1;
   }
   fprintf(f, "alocacao: stage=%d fmt=%d rc_alloc=%#x rc_map=%#x va=%#lx stg=%#lx\n", s.stage, s.fmt, s.rc_alloc, s.rc_map, s.va, s.stg);
+  if (s.fmt != 28 && s.fmt != 24) { fprintf(f, "unknown game display format %d; no frame generation\n", s.fmt); fclose(f); return 1; }
   g_disp_fmt = s.fmt == 24 ? 50u : 56u;
-  if (s.fmt == 24) {   /* HDR: o jogo muda os buffers de tela (10 bits, comprimidos) e as texturas internas: nao liga */
-    fprintf(f, "HDR ligado: frame gen nao suportada ainda\n");
-    notify("LPZ Framegen: HDR is not supported yet - turn off HDR in PS5 settings");
-  }
+  g_hdr = s.fmt == 24;
+  fprintf(f, "display path: %s, game format=%u, GPU colour format=%u, MihawkGen without Guard\n",
+          g_hdr ? "HDR" : "SDR", s.fmt, g_disp_fmt);
+  if (g_hdr) notify("gk-lpz: HDR pipeline selected; checking generated frames");
   g_stg = s.stg;
   if (s.stage == 3 && g_stg) {   /* teste da area de passagem: 64 bytes ida e volta */
     uint8_t t1[64], t2[64]; for (int j = 0; j < 64; j++) t1[j] = (uint8_t)(j * 7 + 1);
@@ -859,9 +1091,30 @@ int main(void) {
     fprintf(f, "teste passagem: copyin=%d copyout=%d igual=%d\n", r1, r2, !memcmp(t1, t2, 64));
     if (r1 || r2 || memcmp(t1, t2, 64)) g_stg = 0;
   }
+#ifdef GK_HDR_AUTO
+  /* A display-mode change can race the injector while it builds its GPU
+   * tables. Recheck after the blob has run, before uploading any lists. */
+  int display_stable = 1;
+  { uint32_t cave[15] = {0}, reset = 0; uint64_t buf0 = 0, buf1 = 0;
+    if (kernel_proc_copyout(pid, MH_CAVE_STATE, cave, sizeof cave) ||
+        kernel_proc_copyout(pid, BASE + 0xE3BDD40u, &reset, sizeof reset) ||
+        kernel_proc_copyout(pid, BASE + 0xE3BEE20u, &buf0, sizeof buf0) ||
+        kernel_proc_copyout(pid, BASE + 0xE3BEE40u, &buf1, sizeof buf1) ||
+        cave[0] != 2 || cave[11] != (uint32_t)s.fmt || reset ||
+        cave[12] != cave[13] || cave[12] != s.display_reg_count ||
+        (g_hdr && cave[14] != 12) ||
+        buf0 != s.display_buf0 || buf1 != s.display_buf1) display_stable = 0;
+    if (!display_stable) fprintf(f, "display changed during injector setup: state=%u registered_fmt=%u current_fmt=%d reset=%u registrations=%u; refusing GPU upload\n",
+                                 cave[0], cave[11], s.fmt, reset, cave[12]);
+  }
+#endif
   if (g_guard_msg != -2) fprintf(f, "protecao: a montagem do tipo %d caiu na sessao anterior; voltando para o modo %d\n", g_guard_msg, g_set.modo);
   guard_set(s.pipe_kind);
-  int ok = s.stage == 3 && g_stg ? pipe_upload(pid, f, &s) : 0;
+  int ok = s.stage == 3 && g_stg
+#ifdef GK_HDR_AUTO
+           && display_stable
+#endif
+           ? pipe_upload(pid, f, &s) : 0;
   /* a start refused with the game still running is not a crash: clear the marker, or the next start would switch this mode
    * off and say it crashed (issue #11) */
   if (!ok && !RD()) { remove(MODE_GUARD); g_guard_on = 0; fprintf(f, "protecao: montagem recusada sem queda (nao e crash), marcador apagado\n"); }
@@ -911,8 +1164,27 @@ int main(void) {
     int t_switch = 0; uint64_t gen_switch = 0;
     #endif
     for (int t = 0; ; t++) {
+#ifdef GK_CLOSE_DRAIN
+      static int close_reported;
+#endif
       for (int q = 0; q < 100; q++) {                /* controle: 100 leituras por segundo */
         usleep(10000);
+#ifdef GK_FOCUS_PAUSE
+        if (q % 5 == 0) focus_watch_tick(&focus_watch, pid, f);
+#endif
+#ifdef GK_CLOSE_DRAIN
+        if (!close_reported && q % 10 == 0) {
+          uint32_t seen = 0;
+          if (!kernel_proc_copyout(pid, MH_STATE_ADDR + __builtin_offsetof(struct mh_state, close_seen), &seen, sizeof seen) && seen) {
+            close_reported = 1;
+            if (!kernel_proc_copyout(pid, MH_STATE_ADDR, &s, sizeof s)) {
+              fprintf(f, "close drain entered: calls=%u result=%u active=%u\n",
+                      s.close_calls, s.close_drain_result, s.flip_active);
+              fsync(fileno(f));
+            }
+          }
+        }
+#endif
         #ifndef LPZ_HEADLESS
         uint32_t b = 0; kernel_proc_copyout(pid, MH_STATE_ADDR + __builtin_offsetof(struct mh_state, pad_buttons), &b, 4);
         struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1014,7 +1286,13 @@ int main(void) {
           fprintf(f, "t=%d profundidade vazia (%u de %u): trocada para %#lx, refeito ok=%d, fg=%d\n", t, mx[4], smp, g_ext_addr[1], r, !g_vg_hold);
         }
       }
-      if (find_game() != pid) { fprintf(f, "jogo fechou apos %d s, gerados=%lu\n", t, s.gen_frames); fclose(f); return 0; }
+      if (find_game() != pid) {
+#ifdef GK_CLOSE_DRAIN
+        fprintf(f, "close drain: calls=%u result=%u active=%u\n",
+                s.close_calls, s.close_drain_result, s.flip_active);
+#endif
+        fprintf(f, "jogo fechou apos %d s, gerados=%lu\n", t, s.gen_frames); fclose(f); return 0;
+      }
       RD();
       if (t == 10 || t == 30 || t == 90 || (t > 90 && t % 120 == 0)) pace_report(f, &s);
       if (t == 10 || t == 30) {
@@ -1052,9 +1330,20 @@ int main(void) {
   for (i = 0; i < 50; i++) { usleep(100000); RD(); if (s.stage == 9 || s.stage == -1 || s.stage == -2 || s.stage == -4) break; }
   fprintf(f, "taxa de troca: 60Hz rc=%#x  volta 30Hz rc=%#x\n", s.rc_rate, s.rc_rate_back);
   fprintf(f, "parada: stage=%d munmap=%#x release=%#x gerados=%lu\n", s.stage, s.rc_munmap, s.rc_release, s.gen_frames);
+#ifdef GK_HDR_AUTO
+  if (s.display_reset_trip) fprintf(f, "display reset detected; generated flips stopped for this game session\n");
+#endif
   int urc = write_code(pid, HOOK, ORIG, 5);
   kernel_proc_copyout(pid, HOOK, cur, 5);
   fprintf(f, "desinstalado rc=%d original=%d\n", urc, !memcmp(cur, ORIG, 5));
+#ifdef GK_CLOSE_DRAIN
+  /* In a still-running game, return the import to the exact pointer seen at
+   * installation. A process already gone cannot be written safely. */
+  if (find_game() == pid) {
+    int cr = write_code(pid, MH_UNREG_GOT, &unreg_got, sizeof unreg_got);
+    fprintf(f, "close drain GOT restored rc=%d\n", cr);
+  }
+#endif
   fclose(f);
   notify(MODE == 1 ? "LPZ Framegen: MihawkGen snapshot ready" : "LPZ Framegen: MihawkGen OFF");
   return 0;

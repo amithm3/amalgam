@@ -11,6 +11,7 @@
 #define MH_OFF_STREAM 0x70000ULL            /* igual a MP_OFF_STREAM do pipe.h */
 #define MH_STREAM_SLOT 0x8000ULL            /* streams: k=0, k=1, foto */
 #define MH_PAD_GOT    (0x400000ULL + 0xa3ea780)
+#define MH_UNREG_GOT  (0x400000ULL + 0xa3eaa80)  /* N5KDtkIjjJ4: sceVideoOutUnregisterBuffers */
 #define MH_OFF_UI     0xC0000ULL            /* igual a MP_OFF_UI */
 #define MH_UI_ROWS 16
 #define MH_UI_COLS 44
@@ -67,6 +68,19 @@ struct mh_state {
   uint32_t dbl_words[2], dbl_ov[2][4];
   int32_t gen_idx2, dbl_on;              /* gen_idx2: indice do 4o buffer (-1 = nao ha) */
   uint32_t dbl_pend_max, dbl_frames;     /* so dobra se a fila estiver em ate dbl_pend_max trocas pendentes */
+  /* Keep the registration and game-buffer identity seen at setup. A display
+   * reset invalidates all GPU descriptors built from those buffers. */
+  uint64_t display_buf0, display_buf1;
+  uint32_t display_reg_count, display_reset_trip;
+#ifdef GK_FOCUS_PAUSE
+  /* The payload disables GPU injection before ShellUI suspends the game. */
+  uint32_t focus_pause;
+#endif
+#ifdef GK_CLOSE_DRAIN
+  /* The game's own VideoOut unregister path runs before VideoOut close. */
+  uint64_t fn_unregister, fn_flip_pending;
+  uint32_t flip_active, close_seen, close_calls, close_drain_result;
+#endif
   uint8_t ui[MH_UI_BYTES];               /* copiado para va + MH_OFF_UI a cada quadro */
 };
 #define MH_STG_SIZE 0x100000ULL
