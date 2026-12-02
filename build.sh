@@ -40,6 +40,10 @@ echo "LPZ build $LPZ_VERSION  ($(clang --version | head -1))"
 PS5CC=(clang --sysroot="$S" -target x86_64-sie-ps5 -isysroot "$S" -isystem "$S/target/include"
        -L "$S/target/lib" -L "$S/target/user/homebrew/lib" -fno-stack-protector -fno-plt -femulated-tls -Wall -O2)
 PS5LIBS=(-lc -lkernel_web -lSceLibcInternal -lSceNet -lSceNotification)
+if [[ "$EXTRA_CFLAGS" == *-DGK_FOCUS_PAUSE* ]]; then
+  PS5CC+=(-Wl,--build-id=sha1)
+  PS5LIBS+=(-lSceSystemService)
+fi
 
 # 1. shaders (optional)
 if [ "${REBUILD_SHADERS:-0}" = 1 ]; then
@@ -70,13 +74,19 @@ fi
 cd "$ROOT/source/mihawk"
 "$PY" -I -B -c "b=open('../menu/font.bin','rb').read();open('font_bin.h','w',newline='').write('#define FONT_LEN %d\nstatic const unsigned char FONT[%d] = {%s};\n'%(len(b),len(b),','.join(str(x) for x in b)))"
 clang -target x86_64-unknown-none -ffreestanding -fno-pic -fno-pie -mno-red-zone -fno-stack-protector -fno-builtin \
-      -mgeneral-regs-only -fno-jump-tables -O2 -Wall -c blob.c -o "$OUT/blob.o"
+      -mgeneral-regs-only -fno-jump-tables -O2 -Wall $EXTRA_CFLAGS -c blob.c -o "$OUT/blob.o"
 ld.lld -m elf_x86_64 -T blob.ld -o "$OUT/blob.elf" "$OUT/blob.o" 2>/dev/null   # -m: MSYS2's lld defaults to MinGW
 llvm-objcopy -O binary "$OUT/blob.elf" "$OUT/blob.bin"
 BLOB_ADDR=$(awk '$2=="MH_BLOB_ADDR"{sub("ULL","",$3);print $3}' state.h); BLOB_MAX=$(awk '$2=="MH_BLOB_MAX"{sub("ULL","",$3);print $3}' state.h)
 grep -qi "\. = $BLOB_ADDR;" blob.ld || { echo "blob.ld does not link at MH_BLOB_ADDR ($BLOB_ADDR)"; exit 1; }
 llvm-nm "$OUT/blob.elf" | awk -v a="$BLOB_ADDR" '$3=="mh_pad"{print "#define BLOB_PAD_OFF (0x" $1 " - " tolower(a) ")"}' > blob_off.h
-grep -q BLOB_PAD_OFF blob_off.h
+if [[ "$EXTRA_CFLAGS" != *-DGK_CLOSE_DRAIN* || "$EXTRA_CFLAGS" != *-DLPZ_HEADLESS* ]]; then
+  grep -q BLOB_PAD_OFF blob_off.h
+fi
+if [[ "$EXTRA_CFLAGS" == *-DGK_CLOSE_DRAIN* ]]; then
+  llvm-nm "$OUT/blob.elf" | awk -v a="$BLOB_ADDR" '$3=="mh_unregister"{print "#define BLOB_CLOSE_OFF (0x" $1 " - " tolower(a) ")"}' >> blob_off.h
+  grep -q BLOB_CLOSE_OFF blob_off.h
+fi
 "$PY" -I -B -c "import sys;b=open(sys.argv[1],'rb').read();assert len(b)<=int(sys.argv[2],16),(len(b),sys.argv[2]);open('blob_bin.h','w',newline='\n').write('static const unsigned char BLOB[%d] = {%s};\n'%(len(b),','.join(str(x) for x in b)))" "$OUT/blob.bin" "$BLOB_MAX"
 
 # 4. injector (release: AUTO, MODE 2, no Lossless code)
