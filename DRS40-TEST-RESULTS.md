@@ -27,6 +27,25 @@ The PS5 ran `gk-lzp-lsfg-drs40-trial.elf` with SHA-256
   launcher entered its one-session wait state, and the PS5 Home screen stayed
   responsive while the live kernel recording was stopped.
 
+## HDR session
+
+- A fresh boot used PS5 HDR Always On with the same ELF and private LSFG pack.
+  Boot3 confirmed HDMI 120 Hz and the same 40-FPS timing and graphics patches.
+  The launcher selected game display format 24 (HDR); Mihawk confirmed memory
+  type 12, GPU colour format 50, the HDR LSFG path, and active generated flips.
+- The game ran for 341 seconds with 16,017 generated flip requests. The user
+  reported normal speed, a clean HDR image, and smooth motion in the busy and
+  quiet scenes, including scale changes.
+- The controller reduced **50% → 45%** at 38.04 FPS, restored **45% → 50%**
+  at 41.79 FPS, repeated that down/up cycle at 38.35/40.61 FPS, and reduced
+  to 45% again at 37.38 FPS shortly before the game closed. Sampled GPU
+  submission skip counters stayed zero; GPU-list samples were about 1.6–1.7 ms.
+- The user closed GTA VI normally and confirmed Home was immediately responsive.
+  The injector logged `jogo fechou apos 341 s`, and the launcher entered its
+  one-session wait state. The live kernel recorder captured the game's
+  termination and save-data unmount. As requested, there was no three-minute
+  post-close observation period in this session.
+
 ## Interpretation and limits
 
 The scale controller demonstrably wrote **both directions** while gameplay
@@ -36,12 +55,14 @@ The performance response is consistent with a real scale change, not proof of
 the exact shaded pixel dimensions.
 
 The 40-FPS timing patch is **not a strict cap in this LSFG path**: the game flip
-counter reported windows up to roughly 48 FPS. The in-game frame-generation
-hook changes VideoOut flip rate, which likely lets delivery exceed the engine's
-25-ms target. The user said frames above 40 are acceptable. The controller
-only downscales on sustained averages below 38.5 FPS.
+counter reported windows above 40 FPS, including one transient 59.43-FPS HDR
+sample after a scale change. The in-game frame-generation hook changes VideoOut
+flip rate, which likely lets delivery exceed the engine's 25-ms target. The
+user said frames above 40 are acceptable. The controller only downscales on
+sustained averages below 38.5 FPS.
 
-HDR, longer sessions, repeated boots and more demanding scenes remain to be
-tested before considering a release. The raw `/data/lpz` text logs and the live
-klogsrv capture are retained locally under `test-logs/` and contain console
-metadata; they are not included in Git.
+Both SDR and HDR first sessions passed, including scale changes and clean
+immediate closes. Longer sessions, repeated boots, and exact internal texture
+dimensions remain unverified before considering a release. The raw `/data/lpz`
+text logs and the live klogsrv captures are retained locally under `test-logs/`
+and contain console metadata; they are not included in Git.
