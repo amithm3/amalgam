@@ -26,6 +26,14 @@
 #define kernel_proc_copyout game_exit_guard_copyout
 #endif
 #include "../shared/fps_compat.h"
+#ifdef GK_DRS40
+#include "../shared/drs40.h"
+#include "../mihawk/state.h"
+#define DRS_SCALE_ADDR (MH_STATE_ADDR + __builtin_offsetof(struct mh_state, drs_scale_bits))
+#if !defined(LPZ_HEADLESS) || !defined(LPZ_TIMING_ONLY) || !defined(GK_FOCUS_PAUSE)
+#error GK_DRS40 requires the headless timing and focus profile
+#endif
+#endif
 #include "../shared/app_info.h"
 #if defined(GK_HDR_AUTO) && (!defined(LPZ_HEADLESS) || !defined(LPZ_TIMING_ONLY) || defined(LPZ_NO_120))
 #error GK_HDR_AUTO requires the tested headless 120 Hz timing profile
@@ -37,6 +45,11 @@
 #include "cave4.h"   /* versao Private: 3o e 4o buffer (quadro extra quando o jogo atrasa) */
 #else
 #include "cave.h"
+#endif
+#ifdef GK_DRS40
+_Static_assert((DRS_SCALE_ADDR & 3) == 0, "DRS scale must be 4-byte aligned");
+_Static_assert(CAVE_STATE + 0x80 <= MH_STATE_ADDR, "third-buffer state overlaps Mihawk state");
+_Static_assert(DRS_SCALE_ADDR + 4 <= MH_STATE_ADDR + 0xF00, "DRS scale exceeds Mihawk state cave");
 #endif
 int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
 int sceNotificationSend(int userId, bool isLogged, const char *payload);
@@ -159,6 +172,25 @@ rollback:
   fprintf(g_log, "fps unlocker integrated: write failed; rollback attempted\n");
   return -1;
 }
+#ifdef GK_DRS40
+/* A 40-FPS divider on a 60-Hz signal can fall to 20 FPS. If setup fails,
+ * return the four early timing instructions to the game's stock behavior. */
+static int fps_restore_stock(pid_t pid) {
+  int ok = 1;
+  for (size_t i = 0; i < 4; i++) {
+    struct fps_site *s = &g_fps_sites[i];
+    uint8_t now[8];
+    if (kernel_proc_copyout(pid, BASE + s->rva, now, s->len)) { ok = 0; continue; }
+    if (!memcmp(now, s->orig, s->len)) continue;
+    if (memcmp(now, s->patch, s->len) ||
+        write_code(pid, BASE + s->rva, s->orig, s->len) ||
+        kernel_proc_copyout(pid, BASE + s->rva, now, s->len) ||
+        memcmp(now, s->orig, s->len)) ok = 0;
+  }
+  fprintf(g_log, "DRS40: stock FPS timing restore %s\n", ok ? "verified" : "incomplete");
+  return ok;
+}
+#endif
 #endif
 #ifndef LPZ_NO_120
 static int fps_apply_120(pid_t pid) {
@@ -391,14 +423,26 @@ static const struct fix_site LOW_BVH[] = {
   {0x3f7444fu, 6, {0x8b,0x83,0xbc,0x0c,0x00,0x00}, {0x31,0xc0,0x90,0x90,0x90,0x90}}
 };
 #endif
-/* resolucao interna: TAA2U::Update() vira "escala fixa" (18 bytes): mov eax,<escala>; mov [rdi+0x90],eax;
- * mov [rdi+0x94],eax; ret. A frame gen foi feita para 60% (2304x1296 numa saida 4K). */
+/* TAA2U::Update. The tested release writes the fixed scale into both fields.
+ * The DRS trial preserves the game's original broadcast/store instructions
+ * and changes only the broadcast's RIP displacement to our state float.
+ * Runtime changes touch data only, never live executable instructions. */
 static struct fix_site g_res_fix = {0x62eadc0u, 18,
   {0xc4,0xe2,0x79,0x18,0x05,0x23,0x0c,0x99,0x03,0xc5,0xf8,0x13,0x87,0x90,0x00,0x00,0x00,0xc3}, {0}};
-static void build_res_fix(int pct) {
+static int build_res_fix(int pct) {
+#ifdef GK_DRS40
+  (void)pct;
+  int64_t disp = (int64_t)DRS_SCALE_ADDR - (int64_t)(BASE + g_res_fix.rva + 9);
+  if (disp < INT32_MIN || disp > INT32_MAX) return 0;
+  int32_t rel = (int32_t)disp;
+  memcpy(g_res_fix.patch, g_res_fix.orig, g_res_fix.len);
+  memcpy(g_res_fix.patch + 5, &rel, sizeof rel);
+#else
   float f = pct / 100.0f; uint32_t b; memcpy(&b, &f, 4);
   static const uint8_t tail[13] = {0x89,0x87,0x90,0x00,0x00,0x00, 0x89,0x87,0x94,0x00,0x00,0x00, 0xc3};
   g_res_fix.patch[0] = 0xb8; memcpy(g_res_fix.patch + 1, &b, 4); memcpy(g_res_fix.patch + 5, tail, 13);
+#endif
+  return 1;
 }
 static int apply_fix_group(pid_t pid, const struct fix_site *s, int n, const char *name) {
   int orig = 1, done = 1; uint8_t cur[sizeof s->orig];   /* mesmo tamanho dos bytes guardados (antes 10: o de 18 estourava) */
@@ -439,9 +483,17 @@ int main(void) {
   fprintf(g_log, "LPZ-only: 50%% render scale, native LPZ graphics defaults, stock HDMI timing; fps.txt not read\n");
   #else
   #ifdef LPZ_TIMING_ONLY
+  #ifdef GK_DRS40
+  g_fps.fps = 40; g_fps.res_pct = GK_DRS_START_PCT;
+  #else
   g_fps.fps = 60; g_fps.res_pct = 50;
+  #endif
   g_fps.refresh_hz = 120;
+  #ifdef GK_DRS40
+  fprintf(g_log, "DRS40 trial: 40 real FPS cap, internal scale 40-50%% starting at 50%%, 4K output, 120 Hz; fps.txt not read\n");
+  #else
   fprintf(g_log, "LPZ visuals: 50%% scale, default graphics and generator, 60 FPS real cap, timer fix, HDMI 120 Hz; fps.txt not read\n");
+  #endif
   #else
   g_fps.refresh_hz = 120;
   fprintf(g_log, "LPZ-only: 50%% render scale, native LPZ graphics defaults, HDMI 120 Hz requested; fps.txt not read\n");
@@ -494,7 +546,7 @@ int main(void) {
       #if defined(LPZ_PERF_EXTRAS) || defined(LPZ_OPT_BVH)
       if (!apply_fix_group(pid, LOW_BVH, 1, "low_bvh")) fixes = 0;
       #endif
-      build_res_fix(50);
+      if (!build_res_fix(50)) fixes = 0;
       #else
       if (g_fps.close_fix && !apply_fix_group(pid, CLOSE_FIX, 1, "close_fix")) fixes = 0;
       if (!apply_fix_group(pid, WEATHER_FIX, 7, "weather_fix")) fixes = 0;
@@ -505,10 +557,37 @@ int main(void) {
       }
       if (g_fps.low_reflections && !apply_fix_group(pid, LOW_REFL_MAP, 1, "low_reflections map")) fixes = 0;
       if (g_fps.low_bvh && !apply_fix_group(pid, LOW_BVH, 1, "low_bvh")) fixes = 0;
-      build_res_fix((int)g_fps.res_pct);
+      if (!build_res_fix((int)g_fps.res_pct)) fixes = 0;
       #endif
+#ifdef GK_DRS40
+      uint32_t drs_old = 0, drs_init = drs40_scale_bits(GK_DRS_START_PCT), drs_check = 0;
+      int drs_blank = !kernel_proc_copyout(pid, DRS_SCALE_ADDR, &drs_old, sizeof drs_old) && !drs_old;
+      int drs_seeded = drs_blank &&
+          !kernel_proc_copyin(pid, &drs_init, DRS_SCALE_ADDR, sizeof drs_init) &&
+          !kernel_proc_copyout(pid, DRS_SCALE_ADDR, &drs_check, sizeof drs_check) &&
+          drs_check == drs_init;
+      if (!drs_seeded) {
+        fprintf(g_log, "DRS40: state slot occupied or seed failed; refusing scale hook\n");
+        fixes = 0;
+      }
+      if (fixes && !apply_fix_group(pid, &g_res_fix, 1, "dynamic TAA2U")) fixes = 0;
+#else
       if (!apply_fix_group(pid, &g_res_fix, 1, "res_pct TAA2U")) fixes = 0;
+#endif
       if (!fixes) {
+#ifdef GK_DRS40
+        /* The game is stopped here. The optional patch group is incomplete;
+         * return the scale function to its stock bytes before clearing data. */
+        uint8_t drs_code[18];
+        if (!kernel_proc_copyout(pid, BASE + g_res_fix.rva, drs_code, sizeof drs_code) &&
+            !memcmp(drs_code, g_res_fix.patch, sizeof drs_code))
+          write_code(pid, BASE + g_res_fix.rva, g_res_fix.orig, sizeof drs_code);
+        if (drs_blank) {
+          const uint32_t zero = 0;
+          kernel_proc_copyin(pid, &zero, DRS_SCALE_ADDR, sizeof zero);
+        }
+        fps_restore_stock(pid);
+#endif
         int undo = write_code(pid, CAVE_HOOK, CAVE_ORIG, sizeof CAVE_ORIG);
 #ifdef GK_HDR_AUTO
         const uint32_t zero = 0;
@@ -523,6 +602,15 @@ int main(void) {
     #ifndef LPZ_NO_120
     if (r == 1 && g_fps.refresh_hz == 120) {
       int ready120 = force120_negotiate(pid);
+#ifdef GK_DRS40
+      if (!ready120) {
+        if (!kill(pid, SIGSTOP)) {
+          usleep(1000);
+          fps_restore_stock(pid);
+          if (kill(pid, SIGCONT)) fprintf(g_log, "DRS40: SIGCONT failed during 60 Hz fallback\n");
+        } else fprintf(g_log, "DRS40: could not pause game for 60 Hz fallback\n");
+      }
+#endif
 #ifdef GK_HDR_AUTO
       /* The launcher waits for this marker before starting either GPU path.
        * It means both HDMI negotiation and the six game dividers succeeded. */

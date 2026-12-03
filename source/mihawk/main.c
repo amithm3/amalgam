@@ -24,6 +24,12 @@
 #endif
 #include "../shared/app_info.h"
 #include "state.h"
+#ifdef GK_DRS40
+#include "../shared/drs40.h"
+#if !defined(GK_HDR_AUTO) || !defined(GK_FOCUS_PAUSE) || !defined(LPZ_TIMING_ONLY)
+#error GK_DRS40 requires the headless 120 Hz focus profile
+#endif
+#endif
 #include "pipe.h"
 #include "blob_bin.h"
 #include "blob_off.h"
@@ -157,7 +163,11 @@ static int write_code(pid_t pid, intptr_t addr, const void *buf, size_t len) {
  * after the third display buffer has been registered. */
 static int apply_live_fps(pid_t pid, FILE *f) {
   #ifdef LPZ_TIMING_ONLY
+  #ifdef GK_DRS40
+  const uint32_t target_fps = 40;
+  #else
   const uint32_t target_fps = 60;
+  #endif
   #else
   struct fps_compat cfg;
   if (fps_compat_load(FPS_COMPAT_PATH, &cfg) != 1) {
@@ -378,6 +388,48 @@ static void ov_update(pid_t pid, struct mh_state *s) {
   }
   g_lc = s->calls; g_lg = s->gen_frames; g_lt = now;
 }
+#ifdef GK_DRS40
+static void drs40_tick(struct drs40_ctrl *c, pid_t pid, FILE *f,
+                       const struct mh_state *s, int paused) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  uint64_t now = (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000;
+  int active = s->stage == 5 && !paused && !s->focus_pause &&
+               s->gen_frames > 10 && s->fg_on && !g_vg_hold;
+  unsigned fps = 0, prior = c->pct;
+  int move = drs40_step(c, now, s->calls, active, &fps);
+  if (!move) {
+    if (fps && c->samples % 5 == 0)
+      fprintf(f, "DRS40 sample: real=%.2f FPS, internal scale=%u%%\n", fps / 1000.0, c->pct);
+    return;
+  }
+  const uint32_t expected = drs40_scale_bits(prior);
+  const uint32_t wanted = drs40_scale_bits(c->pct);
+  uint32_t found = 0, check = 0;
+  const uint64_t addr = MH_STATE_ADDR + __builtin_offsetof(struct mh_state, drs_scale_bits);
+  int alive = find_game() == pid;
+  int read_ok = alive && !kernel_proc_copyout(pid, addr, &found, sizeof found);
+  int write_attempted = 0, write_ok = 0;
+  if (read_ok && found == expected) {
+    write_attempted = 1;
+    write_ok = !kernel_proc_copyin(pid, &wanted, addr, sizeof wanted) &&
+               !kernel_proc_copyout(pid, addr, &check, sizeof check) && check == wanted;
+  }
+  if (!write_ok) {
+    /* An unexpected value means another writer or a partial copy. Do not
+     * keep adapting an unknown game state. */
+    if (write_attempted && find_game() == pid) kernel_proc_copyin(pid, &expected, addr, sizeof expected);
+    unsigned attempted = c->pct;
+    c->pct = prior;
+    c->cooldown_windows = 0xffffffffu;
+    fprintf(f, "DRS40 disabled: scale write/readback failed or game exited (old=%u new=%u found=%#x check=%#x)\n",
+            prior, attempted, found, check);
+    return;
+  }
+  fprintf(f, "DRS40: real=%.2f FPS, internal scale %u -> %u%% (4K output unchanged)\n",
+          fps / 1000.0, prior, c->pct);
+}
+#endif
 /* diagnostico de ritmo: intervalos entre entregas do jogo e estado da fila de exibicao */
 static double g_tsc_mhz;
 static uint64_t rd_tsc(void) { uint32_t lo, hi; __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi)); return ((uint64_t)hi << 32) | lo; }
@@ -946,6 +998,9 @@ int main(void) {
   uint8_t cur[5]; kernel_proc_copyout(pid, HOOK, cur, 5);
   if (memcmp(cur, ORIG, 5)) { fprintf(f, "gancho ocupado\n"); fclose(f); notify("LPZ Framegen: hook already in use"); return 1; }
   struct mh_state s; memset(&s, 0, sizeof s);
+#ifdef GK_DRS40
+  s.drs_scale_bits = drs40_scale_bits(GK_DRS_START_PCT);
+#endif
   s.fn_dmsize  = sym(pid, "libkernel.sprx", "sceKernelGetDirectMemorySize");
   s.fn_alloc   = sym(pid, "libkernel.sprx", "sceKernelAllocateDirectMemory");
   s.fn_map     = sym(pid, "libkernel.sprx", "sceKernelMapDirectMemory");
@@ -1055,7 +1110,18 @@ int main(void) {
 #endif
     if (kernel_proc_copyout(pid, MH_BLOB_ADDR, was, sizeof was) || kernel_proc_copyout(pid, MH_STATE_ADDR, st, sizeof st)) { fprintf(f, "falha leitura (area livre)\n"); fclose(f); return 1; }
     if (memcmp(was, BLOB, 20)) for (size_t j = 0; j < sizeof was; j++) used |= was[j];            /* not our routine */
-    if (*(uint64_t *)st != MH_MAGIC) for (size_t j = 0; j < sizeof st; j++) used |= st[j];       /* not our state */
+    if (*(uint64_t *)st != MH_MAGIC) {
+#ifdef GK_DRS40
+      const size_t drs_off = __builtin_offsetof(struct mh_state, drs_scale_bits);
+      uint32_t seeded = 0;
+      memcpy(&seeded, st + drs_off, sizeof seeded);
+      if (seeded != drs40_scale_bits(GK_DRS_START_PCT)) used = 1;
+      for (size_t j = 0; j < sizeof st; j++)
+        if (j < drs_off || j >= drs_off + sizeof seeded) used |= st[j];
+#else
+      for (size_t j = 0; j < sizeof st; j++) used |= st[j];       /* not our state */
+#endif
+    }
     if (used) { fprintf(f, "area de codigo ou estado em uso por outra coisa (outro patch do jogo?)\n"); fclose(f);
                 notify("LPZ Framegen: another game patch uses the same memory - remove it and restart the game"); return 1; } }
   /* monta tudo antes de tocar no jogo */
@@ -1200,6 +1266,9 @@ int main(void) {
     #ifndef LPZ_HEADLESS
     int t_switch = 0; uint64_t gen_switch = 0;
     #endif
+    #ifdef GK_DRS40
+    struct drs40_ctrl drs_ctrl = {.pct = GK_DRS_START_PCT};
+    #endif
     for (int t = 0; ; t++) {
 #ifdef GK_CLOSE_DRAIN
       static int close_reported;
@@ -1231,6 +1300,10 @@ int main(void) {
       }
       if (t % 10 == 9) gpu_time_report(f);
       RD(); ov_update(pid, &s);
+      #ifdef GK_DRS40
+      if (drs_ctrl.cooldown_windows != 0xffffffffu)
+        drs40_tick(&drs_ctrl, pid, f, &s, focus_watch.paused);
+      #endif
       if (!active_reported && s.stage == 5 && s.gen_frames >= 10) {
         active_reported = 1;
         fprintf(f, "generated flip requests observed: game flip calls=%lu generated=%lu stage=%d\n", s.calls, s.gen_frames, s.stage);

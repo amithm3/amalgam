@@ -82,6 +82,11 @@ struct mh_state {
   uint32_t flip_active, close_seen, close_calls, close_drain_result;
 #endif
   uint8_t ui[MH_UI_BYTES];               /* copiado para va + MH_OFF_UI a cada quadro */
+#ifdef GK_DRS40
+  /* Boot3 seeds this before Mihawk starts. The original TAA2U instruction
+   * broadcasts this aligned float to both internal scale fields. */
+  uint32_t drs_scale_bits;
+#endif
 };
 #define MH_STG_SIZE 0x100000ULL
 #define MH_DBL_SLOT 0x10000ULL
