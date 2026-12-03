@@ -1,4 +1,4 @@
-# Amalgam v0.10.0
+# Amalgam v0.10.1
 
 **LSFG frame generation for GTA VI on a jailbroken base PS5, with settings you can change while you play.**
 Amalgam is a fork of [gk-lzp-lsfg](https://github.com/gangouskhan/gk-lzp-lsfg) v0.9, itself a fork of
@@ -89,10 +89,12 @@ Amalgam stands on other people's work:
   extracted locally from each owner's DLL. Not distributed here.
 - **[GTA VI FPS Unlocker](https://github.com/HSgod/ps5-fpsunlocker-gta6)** by **HSgod**: patch locations and
   behaviour for timing, graphics, HDMI 120 Hz, weather and close fixes (via gk).
-- **[VI-Patch](https://github.com/ZiZc3/VI-Patch)** by **ZiZc3**: the byte patches for no vignette, no dark edges,
-  no depth of field, no lens flare and skip intro logos, and its VI-PATCH Settings tab, which showed how GTA VI's
-  menu can be extended. Amalgam's Graphics tab is its own implementation (own code, records, text and memory)
-  built on what that tab revealed.
+- **[VI-Patch](https://github.com/ZiZc3/VI-Patch)** by **ZiZc3** and the researchers it credits: where vignette,
+  dark edges, depth of field, lens flare and the intro movie live in the game. Amalgam's no vignette and no dark
+  edges are its own patches; no depth of field, no lens flare and skip intro logos still use VI-Patch's byte
+  sequences until Amalgam's own replace them ([permission asked](https://github.com/ZiZc3/VI-Patch/issues/156)).
+  VI-Patch's Settings tab showed how GTA VI's menu can be extended; Amalgam's Graphics tab is its own
+  implementation (own code, records, text and memory).
 - **ViceTuner**: the inspiration for the web UI and the live-settings feature set.
 - **[PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk)**: the toolchain.
 - **[ps5debug-NG](https://github.com/Pharaoh2k/ps5debug-NG)** by **Pharaoh2k**: the debugger that pinpointed the
@@ -101,5 +103,5 @@ Amalgam stands on other people's work:
 
 ## License
 
-[GNU GPL v3 or later](LICENSE), like gk-lzp-lsfg and LPZ Framegen. The VI-Patch byte patches are credited above;
+[GNU GPL v3 or later](LICENSE), like gk-lzp-lsfg and LPZ Framegen. The remaining VI-Patch byte patches are credited above;
 VI-Patch's repository does not state a license.

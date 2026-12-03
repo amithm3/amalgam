@@ -25,7 +25,7 @@ CODE_A, CODE_A_END = 0x8f69380, 0x8f69400
 # code lives BEFORE the blob: after gk's force120 cave (0x8f69500 + 111) and below the blob at 0x8f6a600.
 CODE_B, CODE_B_END = 0x8f69580, 0x8f69680
 CODE_C, CODE_C_END = 0x8f69680, 0x8f696c0
-RO, RO_END = 0xa3eda40, 0xa3f0000
+RO, RO_END = 0xa3eda40, 0xa3eff00   # 0xa3eff00..: no-dark-edges constants (gk_patches.h)
 RW, RW_END = 0xe7c5500, 0xe7c6000
 
 # game addresses (rva)
