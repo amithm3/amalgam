@@ -1,4 +1,4 @@
-# Amalgam v0.10.1
+# Amalgam v0.10.2
 
 **LSFG frame generation for GTA VI on a jailbroken base PS5, with settings you can change while you play.**
 Amalgam is a fork of [gk-lzp-lsfg](https://github.com/gangouskhan/gk-lzp-lsfg) v0.9, itself a fork of
@@ -88,11 +88,15 @@ Amalgam stands on other people's work:
 - **[Lossless Scaling](https://store.steampowered.com/app/993090/Lossless_Scaling/)** by **THS**: the LSFG shaders,
   extracted locally from each owner's DLL. Not distributed here.
 - **[GTA VI FPS Unlocker](https://github.com/HSgod/ps5-fpsunlocker-gta6)** by **HSgod**: patch locations and
-  behaviour for timing, graphics, HDMI 120 Hz, weather and close fixes (via gk).
+  behaviour for timing, graphics, HDMI 120 Hz and close fix (via gk), and Amalgam's weather fix (its forecast
+  bypass, GPL-3.0). HSgod in turn credits [illusionyy](https://github.com/illusionyy/ps-patch-system) (the HDMI
+  120 Hz negotiation method), [Eizovoid](https://github.com/Eizovoid/gta-vi-ps5-patches) (the close-game error lead),
+  Criminai (fwTimer offsets), [OverkillLabs3](https://github.com/OverkillLabs3) (graphics-settings mapping) and
+  [armanate](https://github.com/armanate/rdr2-60fps-runtime-patcher) (runtime patcher architecture).
 - **[VI-Patch](https://github.com/ZiZc3/VI-Patch)** by **ZiZc3** and the researchers it credits: where vignette,
-  dark edges, depth of field, lens flare and the intro movie live in the game. Amalgam's no vignette and no dark
-  edges are its own patches; no depth of field, no lens flare and skip intro logos still use VI-Patch's byte
-  sequences until Amalgam's own replace them ([permission asked](https://github.com/ZiZc3/VI-Patch/issues/156)).
+  dark edges, depth of field, lens flare and the intro movie live in the game. Amalgam's no vignette, no dark
+  edges and no depth of field are its own patches; no lens flare and skip intro logos still use VI-Patch's byte
+  sequences until Amalgam's own replace them or ZiZc3 agrees ([permission asked](https://github.com/ZiZc3/VI-Patch/issues/156)).
   VI-Patch's Settings tab showed how GTA VI's menu can be extended; Amalgam's Graphics tab is its own
   implementation (own code, records, text and memory).
 - **ViceTuner**: the inspiration for the web UI and the live-settings feature set.

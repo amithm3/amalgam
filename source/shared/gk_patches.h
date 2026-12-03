@@ -1,8 +1,8 @@
 #pragma once
 /* Visual QoL patches for GTA VI 01.002.001 (PPSA38500), the same RVAs gk's
- * boot3 uses (runtime address = 0x400000 + rva). No vignette and no dark edges
- * are Amalgam's own patches, written against the game code. No depth of field,
- * no lens flare and skip intro logos are still VI-Patch's byte sequences
+ * boot3 uses (runtime address = 0x400000 + rva). No vignette, no dark edges and
+ * no depth of field are Amalgam's own patches, written against the game code.
+ * No lens flare and skip intro logos are still VI-Patch's byte sequences
  * (src/patches.h), credited in the README, until Amalgam's own replace them.
  *
  * Every group is all-or-nothing: it is written only when every site holds
@@ -32,9 +32,10 @@ static const struct gk_site GK_VIGNETTE[] = {
   {0xa722ae, 1, "01", "ff"},   /* cmp byte [state], 1  ->  cmp byte [state], 0xff */
   {0xa724c4, 1, "40", "00"},   /* test al, 0x40        ->  test al, 0 */
 };
-/* No depth of field */
+/* No depth of field (Amalgam's own): the depth-of-field setup has its own "off" path (mode = 0, also stored at
+ * +0x1b8) that it takes when a capability check fails. Make that branch unconditional (je -> jmp), one byte. */
 static const struct gk_site GK_DOF[] = {
-  {0x40252bb, 1, "02", "00"},
+  {0x40253d4, 1, "74", "eb"},
 };
 /* No dark edges (Amalgam's own): the post-effects edge gradient reads five runtime parameters. Point those loads at
  * Amalgam's own neutral constants (1.0 x4, then zeros) in the RELRO page slack; only RIP displacements change. */
