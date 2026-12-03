@@ -12,6 +12,22 @@ get `gk-lzp-lsfg.elf` and `gk-lzp-lsfg-dll-converter-v0.9.zip`. The converter
 creates a private `lossless.pack` from **your own** installed Lossless Scaling
 DLL. Neither the DLL nor its shaders are distributed here.
 
+## PS5 Payload Manager source
+
+In Payload Manager, open **Settings → Manage Sources → Add Source** and enter:
+
+`https://raw.githubusercontent.com/gangouskhan/gk-lzp-lsfg/main/payloads.json`
+
+This catalog lists the tested 120 Hz v0.9 ELF. Install or update it through
+Payload Manager, then launch it using the steps below. Adding the source does
+not enable autoload. The experimental 60 Hz ELF remains a separate manual
+download on the v0.9 release page.
+
+The catalog supplies only the ELF. Build your private `lossless.pack` with the
+release converter and place it at `/data/lpz/lossless.pack` as described below.
+When publishing a new ELF, update the catalog's version, release URL, date and
+SHA-256 checksum together so Payload Manager can detect and verify the update.
+
 ## Tested setup
 
 | Item | Supervised setup |
