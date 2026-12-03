@@ -112,6 +112,22 @@ int main(void) {
     remove("/data/lpz/auto.pid");
     return 1;
   }
+#ifdef GK_LSFG_ONLY
+  /* Check the private pack before boot3 changes GTA VI's render heap or
+   * display buffers. The injector performs the full bounds check later. */
+  FILE *pack = fopen("/data/lpz/lossless.pack", "rb");
+  char magic[8] = {0}; uint32_t abi = 0;
+  int pack_ok = pack && fread(magic, 1, sizeof magic, pack) == sizeof magic &&
+      fread(&abi, 1, sizeof abi, pack) == sizeof abi &&
+      !memcmp(magic, "LPZPACK1", sizeof magic) && abi == 2;
+  if (pack) fclose(pack);
+  if (!pack_ok) {
+    logf2("private lossless.pack missing or wrong ABI; refusing game patches");
+    notify("gk-lzp-lsfg: copy your private lossless.pack to /data/lpz first");
+    remove("/data/lpz/auto.pid");
+    return 1;
+  }
+#endif
   #ifndef LPZ_HEADLESS
   struct fps_compat fps;
   if (fps_compat_load(FPS_COMPAT_PATH, &fps) != 1) {
@@ -122,7 +138,11 @@ int main(void) {
   }
   notify("LPZ Framegen " LPZ_VERSION ": merged payload waiting for GTA VI");
   #else
+#ifdef GK_LSFG_ONLY
+  notify("gk-lzp-lsfg v0.8: waiting for GTA VI");
+#else
   notify("LPZ Framegen " LPZ_VERSION ": LPZ-only payload waiting for GTA VI");
+#endif
   #endif
   for (int ciclo = 1; ; ciclo++) {
     char line[160];
