@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare the local, no-Guard ABI-2 pack builder for gk-lzp-lsfg v0.8.
+"""Prepare the local, no-Guard ABI-2 DLL converter for gk-lzp-lsfg v0.9.
 
 The player's Lossless.dll is selected in the browser and never copied here.
 """
@@ -64,10 +64,10 @@ def main() -> None:
     html = html.replace("Lossless + Guard", "Lossless without Guard")
     html = html.replace('src="lpz_bundle.js"', 'src="lpz_bundle.js?v=lsfg"')
     replacements = {
-        "<title>LPZ Lossless Builder</title>": "<title>gk-lzp-lsfg v0.8 pack builder</title>",
+        "<title>LPZ Lossless Builder</title>": "<title>gk-lzp-lsfg v0.9 DLL converter</title>",
         "<h1><b>LPZ</b> Lossless Builder</h1>": "<h1><b>gk-lzp-lsfg</b> pack builder</h1>",
         "Turns your own Lossless Scaling into a pack that LPZ Framegen can load on the PS5.":
-            "Extracts and compiles shaders from your own Lossless Scaling DLL for gk-lzp-lsfg v0.8 on PS5.",
+            "Extracts and compiles shaders from your own Lossless Scaling DLL for gk-lzp-lsfg v0.9 on PS5.",
         "The result is one small file, <code>lossless.pack</code>, made only for your console. Do not share it.":
             "The result is <code>lossless.pack</code>. Keep it private; do not upload or share it.",
         "With the game closed, send the file by FTP to <code>/data/lpz/lossless.pack</code>.":
@@ -75,7 +75,7 @@ def main() -> None:
         "Start the game. In the LPZ menu, <b>Generator</b> can now be switched to <b>Lossless</b>.":
             "After a cold boot, launch <code>gk-lzp-lsfg.elf</code> once through Payload Manager or Web File Manager, then start GTA VI. LSFG is selected automatically; there is no menu.",
         "If Lossless stays grey, the pack is missing, damaged, or made for another LPZ version: build it again with the builder that came with your LPZ.":
-            "If the payload reports a missing or invalid pack, check the exact path and rebuild with this v0.8 builder.",
+            "If the payload reports a missing or invalid pack, check the exact path and rebuild with this v0.9 converter.",
         "Part of LPZ Framegen (GPL-3.0). Uses opengnm-psbc and Mesa (MIT) compiled to WebAssembly, and Pyodide (MPL-2.0). Lossless Scaling is a product of THS; nothing of it is included in this page.":
             "Derived from the LPZ Framegen builder (GPL-3.0). Uses opengnm-psbc and Mesa (MIT) compiled to WebAssembly, and Pyodide (MPL-2.0). Lossless Scaling is a product of THS; its DLL and shaders are not included in this builder.",
     }

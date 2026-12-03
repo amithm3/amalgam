@@ -210,7 +210,7 @@ int main(void) {
     while (find_game() == pid) nap(2);
     snprintf(line, sizeof line, "ciclo %d: jogo fechou", ciclo); logf2(line);
 #ifdef GK_ONE_SESSION
-    logf2("one-session trial: no new boot3 or injector until a cold reboot");
+    logf2("one-session mode: no new boot3 or injector until a cold reboot");
     for (;;) nap(10);  /* keep auto.pid fresh, preventing a second launcher */
 #endif
     nap(2);

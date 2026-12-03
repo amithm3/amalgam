@@ -1,8 +1,11 @@
-# First supervised DRS40 result — 3 December 2026
+# v0.9 dynamic-resolution test results — 3 December 2026
 
-This is a **local trial**, not a release. The tested v0.8 ELF is unchanged.
-The PS5 ran `gk-lzp-lsfg-drs40-trial.elf` with SHA-256
+These results are from the supervised pre-release trial. The published v0.8
+ELF was not altered during testing. The PS5 ran
+`gk-lzp-lsfg-drs40-trial.elf` with SHA-256
 `f31d1eed8d83127e10fd7ad97cf6a370ec560d8ed44e3c15607eaf4056a85aaf`.
+The v0.9 release build uses the same compile flags and game/LSFG code path,
+with a different version string.
 
 ## SDR session
 

@@ -424,7 +424,7 @@ static const struct fix_site LOW_BVH[] = {
 };
 #endif
 /* TAA2U::Update. The tested release writes the fixed scale into both fields.
- * The DRS trial preserves the game's original broadcast/store instructions
+ * The DRS profile preserves the game's original broadcast/store instructions
  * and changes only the broadcast's RIP displacement to our state float.
  * Runtime changes touch data only, never live executable instructions. */
 static struct fix_site g_res_fix = {0x62eadc0u, 18,
@@ -490,7 +490,7 @@ int main(void) {
   #endif
   g_fps.refresh_hz = 120;
   #ifdef GK_DRS40
-  fprintf(g_log, "DRS40 trial: 40 real FPS cap, internal scale 40-50%% starting at 50%%, 4K output, 120 Hz; fps.txt not read\n");
+  fprintf(g_log, "DRS40: 40 real FPS target, internal scale 40-50%% starting at 50%%, 4K output, 120 Hz; fps.txt not read\n");
   #else
   fprintf(g_log, "LPZ visuals: 50%% scale, default graphics and generator, 60 FPS real cap, timer fix, HDMI 120 Hz; fps.txt not read\n");
   #endif
