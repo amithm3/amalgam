@@ -5,3 +5,5 @@ private/
 install/trial/
 install/release/
 local-builder/
+test-logs/
+install/payload/gk-lzp-lsfg-drs40-trial.elf
