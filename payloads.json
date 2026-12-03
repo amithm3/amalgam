@@ -1,0 +1,19 @@
+{
+  "name": "gk-lzp-lsfg",
+  "payloads": [
+    {
+      "id": "gk-lzp-lsfg",
+      "name": "gk-lzp-lsfg",
+      "filename": "gk-lzp-lsfg.elf",
+      "url": "https://github.com/gangouskhan/gk-lzp-lsfg/releases/download/v0.9/gk-lzp-lsfg.elf",
+      "description": "GTA VI PPSA38500 01.002.001: 2x LSFG with dynamic render scale for base PS5, 4K/120 Hz VRR. Requires your private lossless.pack.",
+      "version": "v0.9",
+      "last_update": "2026-12-03",
+      "category": "Graphics",
+      "checksum": "b866769e4f8f5e0aed19e0c7d1d726db2c17ef906ca62f70d28376939f9dc088",
+      "author": "gangouskhan",
+      "details_url": "https://raw.githubusercontent.com/gangouskhan/gk-lzp-lsfg/main/README.md",
+      "source": "https://github.com/gangouskhan/gk-lzp-lsfg"
+    }
+  ]
+}
