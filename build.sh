@@ -39,7 +39,7 @@ echo "LPZ build $LPZ_VERSION  ($(clang --version | head -1))"
 # PS5 userland payload flags (same as the SDK's prospero-clang)
 PS5CC=(clang --sysroot="$S" -target x86_64-sie-ps5 -isysroot "$S" -isystem "$S/target/include"
        -L "$S/target/lib" -L "$S/target/user/homebrew/lib" -fno-stack-protector -fno-plt -femulated-tls -Wall -O2)
-PS5LIBS=(-lc -lkernel_web -lSceLibcInternal -lSceNet -lSceNotification)
+PS5LIBS=("$S/target/lib/crt1.o" -lc -lkernel_web -lSceLibcInternal -lSceNet -lSceNotification)  # LLVM 18 driver does not add crt1.o
 if [[ "$EXTRA_CFLAGS" == *-DGK_FOCUS_PAUSE* ]]; then
   PS5CC+=(-Wl,--build-id=sha1)
   PS5LIBS+=(-lSceSystemService)
@@ -88,6 +88,7 @@ if [[ "$EXTRA_CFLAGS" == *-DGK_CLOSE_DRAIN* ]]; then
   grep -q BLOB_CLOSE_OFF blob_off.h
 fi
 "$PY" -I -B -c "import sys;b=open(sys.argv[1],'rb').read();assert len(b)<=int(sys.argv[2],16),(len(b),sys.argv[2]);open('blob_bin.h','w',newline='\n').write('static const unsigned char BLOB[%d] = {%s};\n'%(len(b),','.join(str(x) for x in b)))" "$OUT/blob.bin" "$BLOB_MAX"
+git -C "$ROOT" checkout -- source/mihawk/blob_bin.h source/mihawk/blob_off.h   # reuse the release's injected blob
 
 # 4. injector (release: AUTO, MODE 2, no Lossless code)
 "${PS5CC[@]}" -DMODE=2 -DAUTO -DNO_LSFG -DLPZ_VERSION="\"$LPZ_VERSION\"" $EXTRA_CFLAGS \
@@ -98,10 +99,12 @@ fi
 #    BOOT3_CFLAGS= (empty) reproduces the release.
 cd "$ROOT/source/boot3"
 CLANG=clang OBJCOPY=llvm-objcopy "$PY" -I -B mkcave3.py > /dev/null      # third-buffer routine -> cave.h
+"$PY" -I -B mktab.py gk_tab.h                                            # gk tab in the game's Settings -> gk_tab.h
 "${PS5CC[@]}" -DLPZ_VERSION="\"$LPZ_VERSION\"" ${BOOT3_CFLAGS--DWAIT_FOREVER} $EXTRA_CFLAGS -o "$OUT/lpz_boot3.elf" main.c ../shared/fps_compat.c "${PS5LIBS[@]}"
 
 # 6. launcher, embedding the two payloads -> the single release elf
 cd "$ROOT/source/auto"
+"$PY" -I -B -c "import sys,json;h=open(sys.argv[1],encoding='utf-8').read();open(sys.argv[2],'w',newline='\n').write(''.join(json.dumps(h[i:i+400])+'\n' for i in range(0,len(h),400)))" page.html web_page.h
 "${PS5CC[@]}" -DLPZ_VERSION="\"$LPZ_VERSION\"" $EXTRA_CFLAGS -DBOOT3_ELF="$(NP "$OUT/lpz_boot3.elf")" -DMIHAWK_ELF="$(NP "$OUT/lpz_mihawk.elf")" \
     -o "$OUT/lpz_framegen.elf" main.c ../shared/fps_compat.c "${PS5LIBS[@]}"
 

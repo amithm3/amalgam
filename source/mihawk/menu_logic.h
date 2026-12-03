@@ -194,6 +194,9 @@ enum { AV_MODO, AV_FLUXO, AV_RES, AV_GFX, AV_SHARP, AV_FILA, AV_CMENU, AV_CFG, A
 static int g_menu_open, g_sel, g_page;
 static char g_msg[64];
 
+#ifdef GK_MENU
+static void ui_build(void);   /* gk_menu.h */
+#else
 static void ui_build(void) {
   memset(g_ui, 0, sizeof g_ui);
   *(uint32_t *)g_ui = g_menu_open ? 1u : 0u;
@@ -235,6 +238,7 @@ static void ui_build(void) {
   ui_line(15, 4, g_msg[0] ? g_msg : "");
 }
 
+#endif
 /* aplica no jogo o que vale na hora */
 static void apply_live(pid_t pid) {
   /* menu aberto: frame gen em pausa (o quadro anterior nao e mexido -> o menu nao pisca); volta ao fechar */
@@ -254,6 +258,9 @@ static void ui_push(pid_t pid) {
   kernel_proc_copyin(pid, g_ui, MH_STATE_ADDR + __builtin_offsetof(struct mh_state, ui), sizeof g_ui);
 }
 
+#ifdef GK_MENU
+#include "gk_menu.h"
+#else
 /* ---- maquina do controle: chamada a cada ~10 ms com os botoes crus (antes da mascara) */
 static uint32_t g_prev_b;
 static uint64_t g_hold_menu_ms, g_hold_fg_ms, g_repeat_ms;
@@ -281,7 +288,7 @@ static void menu_tick(pid_t pid, uint32_t b, uint64_t now_ms, FILE *log) {
   } else if (!g_combo_fired && g_hold_fg_ms && now_ms - g_hold_fg_ms >= 400) {
     g_combo_fired = 1; g_set.fg = !g_set.fg; settings_save();
     changed = live = 1;
-    notify(g_set.fg ? "LPZ Framegen: frame generation ON" : "LPZ Framegen: frame generation OFF");
+    notify(g_set.fg ? "Amalgam: frame generation ON" : "Amalgam: frame generation OFF");
     if (log) fprintf(log, "atalho: frame gen %d\n", g_set.fg);
   } else if (g_menu_open && !(b & (BT_L1 | BT_R1))) {
     /* navegacao (com repeticao ao segurar cima/baixo) */
@@ -336,3 +343,4 @@ static void menu_tick(pid_t pid, uint32_t b, uint64_t now_ms, FILE *log) {
   if (live) apply_live(pid);
   if (changed) ui_push(pid);
 }
+#endif

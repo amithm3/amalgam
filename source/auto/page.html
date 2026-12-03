@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Amalgam</title>
+<style>
+:root{--bg:#0d0f12;--s1:#161a1f;--s2:#1f242b;--b:#2a3038;--t:#e8eaed;--m:#8b939e;--a:#3d8bfd;--ok:#34c76f;--w:#f0a43a;--e:#ef5350}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--t);font:14px/1.4 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}
+.wrap{max-width:760px;margin:0 auto;padding:16px}
+h1{font-size:18px;margin:4px 0 2px}.ver{color:var(--m);font-size:12px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:14px 0}
+.st{background:var(--s1);border:1px solid var(--b);border-radius:10px;padding:10px}
+.st .v{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums}.st .l{color:var(--m);font-size:12px}
+.phase{background:var(--s1);border:1px solid var(--b);border-radius:10px;padding:10px 12px;margin-bottom:14px}
+.phase b{color:var(--a)}
+.card{background:var(--s1);border:1px solid var(--b);border-radius:12px;margin-bottom:14px}
+.card h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--m);margin:0;padding:12px 14px 4px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border-top:1px solid var(--b)}
+.card h2+.row{border-top:0}
+.rl{font-weight:600}.rs{color:var(--m);font-size:12px}
+.tag{font-size:11px;padding:1px 6px;border-radius:6px;margin-left:6px;background:var(--s2);color:var(--m);font-weight:500}
+.tag.live{color:var(--ok)}.tag.oth{color:var(--w)}
+.seg{display:flex;flex-wrap:wrap;gap:4px;justify-content:flex-end}
+.seg button{background:var(--s2);color:var(--t);border:1px solid var(--b);border-radius:8px;padding:6px 10px;font:600 13px inherit;cursor:pointer;min-width:42px}
+.seg button.on{background:var(--a);border-color:var(--a);color:#fff}
+.sw{width:46px;height:26px;border-radius:13px;background:var(--s2);border:1px solid var(--b);position:relative;cursor:pointer;flex:none}
+.sw:after{content:"";position:absolute;top:2px;left:2px;width:20px;height:20px;border-radius:50%;background:#9aa3ad;transition:.15s}
+.sw.on{background:var(--a);border-color:var(--a)}.sw.on:after{left:22px;background:#fff}
+.foot{color:var(--m);font-size:12px;margin:6px 2px 20px}
+.btn{background:var(--s2);color:var(--t);border:1px solid var(--b);border-radius:8px;padding:7px 12px;font:600 13px inherit;cursor:pointer}
+.toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--s2);border:1px solid var(--b);padding:8px 14px;border-radius:10px;opacity:0;transition:.2s;pointer-events:none}
+.toast.show{opacity:1}
+@media(max-width:560px){.stats{grid-template-columns:repeat(2,1fr)}.row{flex-direction:column;align-items:flex-start}.seg{justify-content:flex-start}}
+</style></head><body><div class="wrap">
+<h1>Amalgam</h1><div class="ver" id="ver"></div>
+<div class="stats">
+<div class="st"><div class="v" id="real">--</div><div class="l">Real FPS</div></div>
+<div class="st"><div class="v" id="shown">--</div><div class="l">Shown FPS</div></div>
+<div class="st"><div class="v" id="drs">--</div><div class="l">Render scale</div></div>
+<div class="st"><div class="v" id="fgs">--</div><div class="l">Frame gen</div></div>
+</div>
+<div class="phase" id="phase">Connecting...</div>
+<div class="card"><h2>Live</h2><div id="live"></div></div>
+<div class="card"><h2>Visual fixes</h2><div id="vis"></div></div>
+<div class="card"><h2>Graphics &middot; next launch</h2><div id="gfx"></div></div>
+<div class="card"><h2>Game fixes &middot; next launch</h2><div id="fix"></div></div>
+<div class="card"><h2>In-game menus</h2><div id="menu"></div></div>
+<div class="foot">Live settings apply within a second. &ldquo;Next launch&rdquo; settings apply the next time GTA VI starts; Amalgam runs one game session per console boot, so that means after a full restart. Settings are saved in /data/lpz/gk.txt.
+<br><br><button class="btn" id="reset">Reset to defaults</button></div>
+</div><div class="toast" id="toast"></div>
+<script>
+const LIVE=[
+{k:'fg',l:'Frame generation',s:'LSFG doubles the real frames',t:'sw'},
+{k:'fps_target',l:'Target',s:'30\u219260 is the most even pacing at 120 Hz; 40\u219280 is smoother and more responsive',t:'seg',v:[30,40],n:['30 \u2192 60','40 \u2192 80']},
+{k:'drs_min',l:'Lowest render scale',s:'DRS drops to this when the game falls under the target',t:'seg',v:[40,45,50,55,60,65]},
+{k:'drs_max',l:'Highest render scale',s:'DRS climbs back up to this when there is headroom',t:'seg',v:[50,55,60,65]},
+{k:'sharp',l:'Sharpness',s:'RCAS on the output (4 = default)',t:'seg',v:[0,1,2,3,4,5,6],n:['Off','1','2','3','4','5','6']},
+{k:'fila',l:'Latency vs smoothness',s:'Frames allowed in the display queue',t:'seg',v:[0,2,3],n:['Unlimited','Lower lag','Smoother']},
+{k:'fps_counter',l:'FPS counter',s:'Real and shown FPS in the corner of the game',t:'sw'}];
+const VIS=[
+{k:'no_vignette',l:'No vignette',s:'No dark corners when driving fast or aiming',live:1},
+{k:'no_dark_edges',l:'No dark edges',s:'Removes the darkening at the top, bottom and sides',live:1},
+{k:'no_dof',l:'No depth of field',s:'Turns off background blur',live:1},
+{k:'no_lens_flare',l:'No lens flare',s:'Removes lens flares from the sun and lights'},
+{k:'skip_intro',l:'Skip intro logos',s:'Straight to loading, no Rockstar logo movie'}];
+const GFX=[
+{k:'low_shadows',l:'Low shadows',s:'Shadow map tier 1 (1280)'},
+{k:'low_volumetric',l:'Low volumetrics',s:'Lighter clouds and fog'},
+{k:'low_reflections',l:'Low reflections',s:'Smaller reflection map'},
+{k:'low_bvh',l:'Low RT BVH',s:'Lighter ray-tracing structure (more FPS)'},
+{k:'motion_blur',l:'Motion blur',s:'Off is best for frame generation'}];
+const FIX=[
+{k:'weather_fix',l:'Weather fix',s:'Rain, clouds, fog and storms come back'},
+{k:'close_fix',l:'Close fix',s:'No CE-108255-1 error when closing the game'}];
+const CMB=['L1+R1+Right','L1+R1+Left','L1+R1+Up','L1+R1+Down','L1+R1+Square','L1+R1+Touch','L1+R1+Options'];
+const MENU=[
+{k:'menu_combo',l:'Open in-game menu',s:'Hold for half a second',t:'seg',v:[0,1,2,3,4,5,6],n:CMB},
+{k:'fg_combo',l:'Frame gen on/off',s:'Hold for half a second',t:'seg',v:[0,1,2,3,4,5,6],n:CMB},
+{k:'game_menu',l:'Graphics tab in the game\u2019s Settings',s:'Settings \u2192 Graphics. Applies at the next start; turn off if the game misbehaves',t:'sw'}];
+let S=null,busy=0;const $=id=>document.getElementById(id);
+function toast(m){const t=$('toast');t.textContent=m;t.classList.add('show');clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove('show'),1600);}
+async function post(k,v,label){S.config[k]=v;render();busy=Date.now();
+ try{const r=await fetch('/api/config',{method:'POST',body:k+'='+v});toast(r.ok?label:'Not saved');}catch(e){toast('Not saved');}}
+function tag(d){if(!d||d.live===undefined)return '';return '<span class="tag live">live</span>';}
+function pstate(k){if(!S||!S.patches||S.patches[k]===undefined||S.patches[k]===-2)return '';const v=S.patches[k];
+ return v===-1?'<span class="tag oth">changed by another tool</span>':'<span class="tag">'+(v?'active':'not active')+'</span>';}
+function rows(id,list){const el=$(id);el.innerHTML='';list.forEach(d=>{const cur=S.config[d.k];const r=document.createElement('div');r.className='row';
+ r.innerHTML='<div><div class="rl">'+d.l+(d.live?tag(d):'')+pstate(d.k)+'</div><div class="rs">'+d.s+'</div></div>';
+ if(d.t==='seg'){const g=document.createElement('div');g.className='seg';d.v.forEach((v,i)=>{const b=document.createElement('button');b.textContent=d.n?d.n[i]:v+'%';if(cur===v)b.className='on';
+  b.onclick=()=>{let c=S.config;if((d.k==='menu_combo'&&v===c.fg_combo)||(d.k==='fg_combo'&&v===c.menu_combo)){toast('Already used by the other shortcut');return;}if(d.k==='drs_min'&&v>c.drs_max){toast('Lowest must not exceed highest');return;}if(d.k==='drs_max'&&v<c.drs_min){toast('Highest must not be under lowest');return;}post(d.k,v,d.l+': '+b.textContent);};g.appendChild(b);});r.appendChild(g);}
+ else{const b=document.createElement('button');b.className='sw'+(cur?' on':'');b.onclick=()=>post(d.k,cur?0:1,d.l+': '+(cur?'off':'on'));r.appendChild(b);}
+ el.appendChild(r);});}
+function render(){rows('live',LIVE);rows('vis',VIS);rows('gfx',GFX);rows('fix',FIX);rows('menu',MENU);}
+async function tick(){try{const j=await (await fetch('/api/status')).json();const first=!S;
+ if(!S||Date.now()-busy>1500){S=j;render();}else{S.fg=j.fg;S.phase=j.phase;S.patches=j.patches;}
+ $('ver').textContent=j.version+' · http://'+j.ip+':'+j.port;
+ const f=j.fg;$('real').textContent=f&&f.real_fps>0?f.real_fps.toFixed(1):'--';$('shown').textContent=f&&f.shown_fps>0?f.shown_fps.toFixed(1):'--';
+ $('drs').textContent=f&&f.drs_pct?f.drs_pct+'%':'--';
+ $('fgs').textContent=!f?'--':f.paused?'Paused':f.hold?'Waiting':f.fg_on?'On':'Off';
+ $('phase').innerHTML='Status: <b>'+(f&&f.stage===5?(f.hold?'waiting for the game’s motion data':f.paused?'paused (game not in focus)':f.fg_on?'frame generation running':'frame generation off'):j.phase)+'</b>';
+}catch(e){$('phase').textContent='Not connected to the PS5';}}
+$('reset').onclick=async()=>{busy=0;await fetch('/api/reset',{method:'POST'});S=null;toast('Defaults restored');tick();};
+tick();setInterval(tick,1000);
+</script></body></html>

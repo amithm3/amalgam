@@ -26,12 +26,16 @@
 #include "state.h"
 #ifdef GK_DRS40
 #include "../shared/drs40.h"
+#include "../shared/gk_cfg.h"
+static unsigned g_drs_start = GK_DRS_START_PCT;
+#include <signal.h>
 #if !defined(GK_HDR_AUTO) || !defined(GK_FOCUS_PAUSE) || !defined(LPZ_TIMING_ONLY)
 #error GK_DRS40 requires the headless 120 Hz focus profile
 #endif
 #endif
 #include "pipe.h"
 #include "blob_bin.h"
+_Static_assert(sizeof BLOB <= 0x936B7D0ULL - MH_BLOB_ADDR, "blob overlaps the gk Settings-tab code (mktab.py CODE_B)");
 #include "blob_off.h"
 #include "font_bin.h"
 #ifdef GK_FOCUS_PAUSE
@@ -164,7 +168,7 @@ static int write_code(pid_t pid, intptr_t addr, const void *buf, size_t len) {
 static int apply_live_fps(pid_t pid, FILE *f) {
   #ifdef LPZ_TIMING_ONLY
   #ifdef GK_DRS40
-  const uint32_t target_fps = 40;
+  const uint32_t target_fps = g_drs_fps;   /* gk.txt fps_target: 30 or 40 */
   #else
   const uint32_t target_fps = 60;
   #endif
@@ -199,10 +203,14 @@ static int apply_live_fps(pid_t pid, FILE *f) {
     }
   size_t written = 0;
   for (; written < sizeof site / sizeof site[0]; written++) {
-    uint8_t check[4];
-    if (kernel_proc_copyin(pid, site[written].patch, BASE + site[written].rva, site[written].len) ||
-        kernel_proc_copyout(pid, BASE + site[written].rva, check, site[written].len) ||
-        memcmp(check, site[written].patch, site[written].len)) goto rollback;
+    uint8_t check[4] = {0};
+    int wr = kernel_proc_copyin(pid, site[written].patch, BASE + site[written].rva, site[written].len);
+    int rd = wr ? -1 : kernel_proc_copyout(pid, BASE + site[written].rva, check, site[written].len);
+    if (wr || rd || memcmp(check, site[written].patch, site[written].len)) {
+      uint32_t got = 0, put = 0; memcpy(&got, check, site[written].len); memcpy(&put, site[written].patch, site[written].len);
+      fprintf(f, "live FPS: site %zu (%#x) write=%d read=%d wanted=%#x found=%#x\n", written, site[written].rva, wr, rd, put, got);
+      goto rollback;
+    }
   }
   fprintf(f, "live FPS: cap=%u target=%u us and fwTimer floors verified\n", target_fps, want);
   return 1;
@@ -389,6 +397,7 @@ static void ov_update(pid_t pid, struct mh_state *s) {
   g_lc = s->calls; g_lg = s->gen_frames; g_lt = now;
 }
 #ifdef GK_DRS40
+static void drs40_write(struct drs40_ctrl *c, pid_t pid, FILE *f, unsigned prior, unsigned fps);
 static void drs40_tick(struct drs40_ctrl *c, pid_t pid, FILE *f,
                        const struct mh_state *s, int paused) {
   struct timespec ts;
@@ -403,6 +412,10 @@ static void drs40_tick(struct drs40_ctrl *c, pid_t pid, FILE *f,
       fprintf(f, "DRS40 sample: real=%.2f FPS, internal scale=%u%%\n", fps / 1000.0, c->pct);
     return;
   }
+  drs40_write(c, pid, f, prior, fps);
+}
+/* writes c->pct (changed from prior) into the game's scale slot, checked; disables DRS on any mismatch */
+static void drs40_write(struct drs40_ctrl *c, pid_t pid, FILE *f, unsigned prior, unsigned fps) {
   const uint32_t expected = drs40_scale_bits(prior);
   const uint32_t wanted = drs40_scale_bits(c->pct);
   uint32_t found = 0, check = 0;
@@ -426,8 +439,87 @@ static void drs40_tick(struct drs40_ctrl *c, pid_t pid, FILE *f,
             prior, attempted, found, check);
     return;
   }
-  fprintf(f, "DRS40: real=%.2f FPS, internal scale %u -> %u%% (4K output unchanged)\n",
+  if (fps) fprintf(f, "DRS40: real=%.2f FPS, internal scale %u -> %u%% (4K output unchanged)\n",
           fps / 1000.0, prior, c->pct);
+  else fprintf(f, "DRS40: range changed in the web UI, internal scale %u -> %u%%\n", prior, c->pct);
+}
+/* QoL: once a second, take the live settings from gk.txt (the web UI writes it) and publish a status line
+ * for the web UI. Only data the menu builds already change while playing: fg_on, fila_max, rc_scale and
+ * the DRS range. */
+static struct gk_cfg g_live;
+static void gk_live_init(FILE *f) {
+  int had = gk_cfg_load(&g_live); char js[1024]; gk_cfg_json(&g_live, js, sizeof js);
+  fprintf(f, "gk.txt %s: %s\n", had ? "loaded" : "absent, defaults", js);
+  g_set.fg = g_live.fg; g_set.sharp = g_live.sharp; g_set.fila = g_live.fila;
+  g_drs_min = (unsigned)g_live.drs_min; g_drs_max = (unsigned)g_live.drs_max;
+  g_drs_fps = (unsigned)g_live.fps_target;
+  g_set.fps = g_live.fps_counter; g_set.c_menu = g_live.menu_combo; g_set.c_fg = g_live.fg_combo;
+}
+/* live switch between 30 and 40 real FPS: the game's frame-time global (data) plus the two launch-time
+ * "mov eax, fps" sites, so a later settings re-init computes the same cap. The game is paused for the
+ * code write (an imm32 inside an instruction), as boot3 does for its 60 Hz fallback. */
+static int gk_set_fps(pid_t pid, FILE *f, unsigned fps) {
+  static const uint32_t CODE[2] = {0x3f73e51u, 0x40d2be1u};
+  uint8_t op[2] = {0}; uint32_t cur_us = 0, want_us = 1000000u / fps;
+  for (int i = 0; i < 2; i++) if (kernel_proc_copyout(pid, BASE + CODE[i], &op[i], 1) || op[i] != 0xb8) {
+    fprintf(f, "FPS target: launch site %d not in gk's form (%#x); not changed\n", i, op[i]); return 0; }
+  if (kernel_proc_copyout(pid, BASE + 0xe3be220u, &cur_us, 4) || cur_us < 16000 || cur_us > 34000) {
+    fprintf(f, "FPS target: frame time %u us unexpected; not changed\n", cur_us); return 0; }
+  if (kill(pid, SIGSTOP)) { fprintf(f, "FPS target: could not pause the game\n"); return 0; }
+  usleep(2000);
+  uint32_t v = fps, chk = 0; int ok = 1;
+  for (int i = 0; i < 2 && ok; i++)
+    ok = !write_code(pid, BASE + CODE[i] + 1, &v, 4) && !kernel_proc_copyout(pid, BASE + CODE[i] + 1, &chk, 4) && chk == v;
+  ok = ok && !kernel_proc_copyin(pid, &want_us, BASE + 0xe3be220u, 4) &&
+       !kernel_proc_copyout(pid, BASE + 0xe3be220u, &chk, 4) && chk == want_us;
+  kill(pid, SIGCONT);
+  fprintf(f, "FPS target: %u real (%u us) %s\n", fps, want_us, ok ? "applied and verified" : "write failed");
+  return ok;
+}
+static void gk_live_tick(pid_t pid, FILE *f, const struct mh_state *s, struct drs40_ctrl *c, int t, int paused) {
+  struct gk_cfg n; gk_cfg_load(&n);
+  if (n.fg != g_live.fg || n.sharp != g_live.sharp || n.fila != g_live.fila || n.fps_counter != g_live.fps_counter ||
+      n.menu_combo != g_live.menu_combo || n.fg_combo != g_live.fg_combo) {
+    g_set.fg = n.fg; g_set.sharp = n.sharp; g_set.fila = n.fila;
+    g_set.fps = n.fps_counter; g_set.c_menu = n.menu_combo; g_set.c_fg = n.fg_combo; apply_live(pid);
+    fprintf(f, "t=%d settings: frame gen %s, sharpness %d, queue %d, fps counter %d, shortcuts %d/%d\n", t, n.fg ? "on" : "off", n.sharp, n.fila, n.fps_counter, n.menu_combo, n.fg_combo);
+  }
+  static int fps_failed;   /* a target that failed is not retried every second */
+  if ((unsigned)n.fps_target != g_drs_fps && n.fps_target != fps_failed) {
+    fps_failed = 0;
+    if (gk_set_fps(pid, f, (unsigned)n.fps_target)) { g_drs_fps = (unsigned)n.fps_target; c->good_windows = 0; c->cooldown_windows = 2; c->last_us = 0; }
+    else fps_failed = n.fps_target;
+  }
+  if ((unsigned)n.drs_min != g_drs_min || (unsigned)n.drs_max != g_drs_max) {
+    g_drs_min = (unsigned)n.drs_min; g_drs_max = (unsigned)n.drs_max;
+    fprintf(f, "t=%d web UI: DRS range %u-%u%%\n", t, g_drs_min, g_drs_max);
+  }
+  if (c->cooldown_windows != 0xffffffffu && (c->pct > g_drs_max || c->pct < g_drs_min)) {   /* keep the scale inside the range */
+    unsigned prior = c->pct;
+    c->pct = c->pct > g_drs_max ? g_drs_max : g_drs_min;
+    c->good_windows = 0; c->cooldown_windows = 2;
+    drs40_write(c, pid, f, prior, 0);
+  }
+  g_live = n;
+  /* status: real and shown frames over the last second */
+  static uint64_t lc, lg, lus;
+  struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+  uint64_t us = (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000;
+  double real = 0, shown = 0;
+  if (lus && us > lus && s->calls >= lc && s->gen_frames >= lg) {
+    double dt = (us - lus) / 1e6;
+    real = (s->calls - lc) / dt; shown = (s->calls - lc + s->gen_frames - lg) / dt;
+  }
+  lc = s->calls; lg = s->gen_frames; lus = us;
+  FILE *o = fopen(GK_STATUS_PATH ".tmp", "w");
+  if (!o) return;
+  fprintf(o, "{\"t\":%d,\"wall\":%ld,\"stage\":%d,\"fg_on\":%d,\"hold\":%d,\"paused\":%d,"
+             "\"real_fps\":%.1f,\"shown_fps\":%.1f,\"drs_pct\":%u,\"drs_min\":%u,\"drs_max\":%u,\"drs_ok\":%d,"
+             "\"generated\":%llu,\"fps_target\":%u}",
+          t, (long)time(NULL), s->stage, s->fg_on ? 1 : 0, g_vg_hold ? 1 : 0, paused ? 1 : 0,
+          real, shown, c->pct, g_drs_min, g_drs_max, c->cooldown_windows != 0xffffffffu,
+          (unsigned long long)s->gen_frames, g_drs_fps);
+  if (!fclose(o)) rename(GK_STATUS_PATH ".tmp", GK_STATUS_PATH);
 }
 #endif
 /* diagnostico de ritmo: intervalos entre entregas do jogo e estado da fila de exibicao */
@@ -537,7 +629,7 @@ static int lsfg_upload(pid_t pid, FILE *f, struct mh_state *s) {
   if (g_lp->need_ext && !g_ext_addr[0] && !ext_scan(pid, f)) { fprintf(f, "vetores do jogo: texturas nao achadas\n"); return 0; }
   if (g_lp->need_ext && !ext_ready()) {                 /* tela de carregamento: as texturas ainda sao provisorias */
     g_vg_hold = 1; fprintf(f, "vetores do jogo: esperando o jogo carregar (vetores %u, profundidade %u referencias)\n", g_ext_cnt[0], g_ext_cnt[1]);
-    notify("LPZ Framegen: waiting for the game to load");
+    notify("Amalgam: waiting for the game to load");
   }
   /* size limit only for the definitive textures. While the game loads (hold) the provisional ones are never read by the GPU
    * and can be larger (2304x1312 on the loading screen at 60%, issue #11); the search after loading checks the size again */
@@ -764,32 +856,31 @@ static int display_id_equal(const struct display_id *a, const struct display_id 
          a->memory_type == b->memory_type && a->registered_fmt == b->registered_fmt &&
          a->fmt == b->fmt;
 }
+static long gate_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000L + t.tv_nsec / 1000000L; }
 static int wait_gameplay_display(pid_t pid, FILE *f) {
   time_t deadline = time(NULL) + 300;
-  notify("gk-lpz: waiting for gameplay frames and display mode");
+  long g0 = gate_ms();
+  notify("Amalgam: waiting for gameplay frames and display mode");
   while (time(NULL) < deadline && find_game() == pid) {
-    /* These reference counts are LPZ's existing loading-screen criterion. A
-     * fixed delay alone can expire during the game's HDR splash transitions. */
-    if (!ext_scan(pid, f) || !ext_ready()) {
-      fprintf(f, "gameplay wait: vectors=%u depth=%u; waiting\n", g_ext_cnt[0], g_ext_cnt[1]);
-      sleep(5); continue;
-    }
+    /* QoL gate: the texture scan itself takes 5-8 s, so the display is checked around it instead of in a separate
+     * window afterwards (and no second confirming scan). Registration counters in display_id change on any
+     * re-registration, so a mode switch during the scan is still caught. Then 1 s of samples as before. */
     struct display_id first = {0}, now = {0};
-    int stable = 1;
-    for (int i = 0; i < 32; i++) {
-      if (find_game() != pid || !display_id_read(pid, &now)) { stable = 0; break; }
-      if (i == 0) first = now;
-      else if (!display_id_equal(&first, &now)) { stable = 0; break; }
-      usleep(250000);
+    int ok_before = display_id_read(pid, &first);
+    int ready = ext_scan(pid, f) && ext_ready();
+    int stable = ok_before && ready;
+    for (int i = 0; stable && i < 4; i++) {
+      if (find_game() != pid || !display_id_read(pid, &now) || !display_id_equal(&first, &now)) stable = 0;
+      else if (i < 3) usleep(250000);
     }
-    if (stable && ext_scan(pid, f) && ext_ready() &&
-        display_id_read(pid, &now) && display_id_equal(&first, &now)) {
-      fprintf(f, "gameplay display settled: fmt=%u memory_type=%u registrations=%u vectors=%u depth=%u\n",
-              now.fmt, now.memory_type, now.registrations, g_ext_cnt[0], g_ext_cnt[1]);
+    if (stable) {
+      fprintf(f, "gameplay display settled after %ld ms: fmt=%u memory_type=%u registrations=%u vectors=%u depth=%u\n",
+              gate_ms() - g0, now.fmt, now.memory_type, now.registrations, g_ext_cnt[0], g_ext_cnt[1]);
       return 1;
     }
-    fprintf(f, "gameplay display changed or vectors not ready; retrying\n");
-    sleep(2);
+    fprintf(f, "gameplay wait +%ld ms: vectors=%u depth=%u display %s; waiting\n", gate_ms() - g0,
+            g_ext_cnt[0], g_ext_cnt[1], !ok_before ? "not ready" : ready ? "changed" : "ok");
+    usleep(500000);
   }
   fprintf(f, "gameplay display did not settle within startup window; frame generation left off\n");
   return 0;
@@ -821,11 +912,11 @@ static int lsfg_rebuild(pid_t pid, FILE *f, struct mh_state *s) {
 static int g_cap_n;
 static int cap_once(pid_t pid, FILE *f, struct mh_state *s, const char *pre, int quiet) {
   if (s->pipe_kind < 1 || s->pipe_kind > LP_NPIPES || !LP_PIPES[s->pipe_kind - 1]->cap_img[0]) {
-    fprintf(f, "captura: so nos modos com captura\n"); notify("LPZ Framegen: capture needs a Guard mode"); return 0;
+    fprintf(f, "captura: so nos modos com captura\n"); notify("Amalgam: capture needs a Guard mode"); return 0;
   }
   const struct lp_pipe *lp = LP_PIPES[s->pipe_kind - 1];
   if (!g_ext_addr[0] && !g_ext_addr[1]) {
-    notify("LPZ Framegen: looking for game motion vectors...");
+    notify("Amalgam: looking for game motion vectors...");
     if (ext_scan(pid, f)) lsfg_rebuild(pid, f, s);
   }
   uint32_t before = s->cap_done, one = 1, now = before;
@@ -853,12 +944,12 @@ static int cap_once(pid_t pid, FILE *f, struct mh_state *s, const char *pre, int
 }
 static void capture(pid_t pid, FILE *f, struct mh_state *s) {
   char pre[64]; snprintf(pre, sizeof pre, "/data/lpz/cap%d_", ++g_cap_n);
-  if (cap_once(pid, f, s, pre, 0)) notify("LPZ Framegen: frames captured");
+  if (cap_once(pid, f, s, pre, 0)) notify("Amalgam: frames captured");
 }
 /* gravacao (diagnostico): 60 capturas, uma por segundo, em /data/lpz/rec/NN_*.rgba */
 static void record(pid_t pid, FILE *f, struct mh_state *s) {
   mkdir("/data/lpz/rec", 0777);
-  notify("LPZ Framegen: recording 60 s");
+  notify("Amalgam: recording 60 s");
   fprintf(f, "gravacao: comeco\n");
   struct timespec t0, tn; clock_gettime(CLOCK_MONOTONIC, &t0);
   int ok = 0;
@@ -868,7 +959,7 @@ static void record(pid_t pid, FILE *f, struct mh_state *s) {
     for (;;) { clock_gettime(CLOCK_MONOTONIC, &tn); if ((tn.tv_sec - t0.tv_sec) * 1000 + (tn.tv_nsec - t0.tv_nsec) / 1000000 >= (i + 1) * 1000) break; usleep(20000); }
   }
   fprintf(f, "gravacao: %d de 60 capturas\n", ok);
-  notify("LPZ Framegen: recording finished");
+  notify("Amalgam: recording finished");
 }
 /* tempo na GPU da nossa lista (relogio da GPU gravado no comeco, antes da montagem e no fim) */
 static uint64_t g_ts_last0, g_ts_n, g_ts_sum, g_ts_max, g_ts_cmp_sum, g_ts_per_sum, g_ts_per_n;
@@ -915,14 +1006,14 @@ int main(void) {
   /* another LPZ already hooked this game (a second launcher still alive): leave everything as it is - its log, the crash
    * marker and the settings belong to the running one (p16+p17: the duplicate read the marker as a crash) */
   { pid_t gp = find_game(); uint8_t hk[5];
-    if (gp > 0 && !kernel_proc_copyout(gp, HOOK, hk, 5) && memcmp(hk, ORIG, 5)) { notify("LPZ Framegen: already running - restart the console fully to load another version"); return 1; } }
+    if (gp > 0 && !kernel_proc_copyout(gp, HOOK, hk, 5) && memcmp(hk, ORIG, 5)) { notify("Amalgam: already running - restart the console fully to load another version"); return 1; } }
   FILE *f = fopen("/data/lpz/mihawk.txt", "w"); if (!f) return 1;
   setvbuf(f, NULL, _IONBF, 0);
 #ifdef GK_LSFG_ONLY
   char pack_status[160];
   if (!lp_pack_load("/data/lpz/lossless.pack", pack_status, sizeof pack_status)) {
     fprintf(f, "LSFG private pack rejected: %s\n", pack_status);
-    fclose(f); notify("gk-lzp-lsfg: missing or invalid lossless.pack"); return 1;
+    fclose(f); notify("Amalgam: missing or invalid lossless.pack"); return 1;
   }
   g_has_lsfg = 1;
   fprintf(f, "LSFG private pack: %s; no Guard\n", pack_status);
@@ -945,6 +1036,9 @@ int main(void) {
   #endif
   g_modo_saved = g_set.modo; g_fluxo_saved = g_set.fluxo;
   #endif
+#ifdef GK_DRS40
+  gk_live_init(f);
+#endif
   if (!access(MODE_GUARD, F_OK)) {                     /* a ultima montagem de modo nao chegou aos 15 s: caiu */
     FILE *gm = fopen(MODE_GUARD, "r"); int bad = -1; if (gm) { if (fscanf(gm, "%d", &bad) != 1) bad = -1; fclose(gm); }
     remove(MODE_GUARD);
@@ -957,13 +1051,13 @@ int main(void) {
     g_guard_msg = bad;
 #ifdef GK_HDR_AUTO
 #ifdef GK_LSFG_ONLY
-    notify("gk-lzp-lsfg: previous game session ended during setup; retry after a cold boot");
+    notify("Amalgam: previous game session ended during setup; retry after a cold boot");
 #else
-    notify("gk-lpz: previous game session ended during setup; using MihawkGen without Guard");
+    notify("Amalgam: previous game session ended during setup; using MihawkGen without Guard");
 #endif
 #else
-    notify(g_set.modo == 7 ? "LPZ Framegen: the last mode crashed the game - switched back to Balanced (MihawkGen + Guard)"
-                           : "LPZ Framegen: MihawkGen + Guard crashed the game - switched to MihawkGen (no Guard)");
+    notify(g_set.modo == 7 ? "Amalgam: the last mode crashed the game - switched back to Balanced (MihawkGen + Guard)"
+                           : "Amalgam: MihawkGen + Guard crashed the game - switched to MihawkGen (no Guard)");
 #endif
   }
 #ifdef GK_HDR_AUTO
@@ -989,17 +1083,20 @@ int main(void) {
 #endif
   pid_t pid = find_game();
 #ifdef GK_LSFG_ONLY
-  fprintf(f, "gk-lzp-lsfg " LPZ_VERSION " mode=%d pid=%d passes=%u kernels=%u total=%#llx\n",
+  fprintf(f, "Amalgam " LPZ_VERSION " mode=%d pid=%d passes=%u kernels=%u total=%#llx\n",
           MODE, pid, LG50.npasses, LG50.nkernels, (unsigned long long)LG50.total);
 #else
   fprintf(f, "lpz framegen mihawk " LPZ_VERSION " modo=%d pid=%d passes=%d kernels=%d total=%#llx\n", MODE, pid, MP_NPASSES, MP_NKERNELS, MP_OFF_TOTAL);
 #endif
-  if (pid < 0) { fclose(f); notify("LPZ Framegen: open GTA VI first"); return 1; }
+  if (pid < 0) { fclose(f); notify("Amalgam: open GTA VI first"); return 1; }
   uint8_t cur[5]; kernel_proc_copyout(pid, HOOK, cur, 5);
-  if (memcmp(cur, ORIG, 5)) { fprintf(f, "gancho ocupado\n"); fclose(f); notify("LPZ Framegen: hook already in use"); return 1; }
+  if (memcmp(cur, ORIG, 5)) { fprintf(f, "gancho ocupado\n"); fclose(f); notify("Amalgam: hook already in use"); return 1; }
   struct mh_state s; memset(&s, 0, sizeof s);
 #ifdef GK_DRS40
-  s.drs_scale_bits = drs40_scale_bits(GK_DRS_START_PCT);
+  { uint32_t seed = 0; unsigned sp;   /* boot3 seeded the slot with gk.txt's drs_max at launch */
+    kernel_proc_copyout(pid, MH_STATE_ADDR + __builtin_offsetof(struct mh_state, drs_scale_bits), &seed, sizeof seed);
+    sp = drs40_pct_from_bits(seed); if (sp) g_drs_start = sp; }
+  s.drs_scale_bits = drs40_scale_bits(g_drs_start);
 #endif
   s.fn_dmsize  = sym(pid, "libkernel.sprx", "sceKernelGetDirectMemorySize");
   s.fn_alloc   = sym(pid, "libkernel.sprx", "sceKernelAllocateDirectMemory");
@@ -1058,7 +1155,7 @@ int main(void) {
           gst[9], gst[9] == 2 ? gst[1] + 1 : 0, gst[9] == 2 ? g_gen + 0x2000000 : 0);
   fprintf(f, "3o buffer: registros extras=%u readicionado=%u tipo=%u formato registrado=%u\n",
           gst[12], gst[13], gst[14], gst[11]);
-  if (gst[0] != 2 || !g_gen) { fclose(f); notify("LPZ Framegen: start the game with lpz_boot3 loaded"); return 1; }
+  if (gst[0] != 2 || !g_gen) { fclose(f); notify("Amalgam: start the game with lpz_boot3 loaded"); return 1; }
 #ifdef GK_HDR_AUTO
   /* Startup can re-register the buffers while HDR mode settles. Only use the
    * most recent registration, and never use a type-11 buffer for HDR output. */
@@ -1083,9 +1180,11 @@ int main(void) {
   }
 #endif
   #if !defined(LPZ_HEADLESS) || defined(LPZ_TIMING_ONLY)
-  if (!apply_live_fps(pid, f)) {
-    fclose(f); notify("LPZ Framegen: live FPS setup failed; see mihawk.txt"); return 1;
-  }
+  /* QoL: the faster gameplay gate can land while the game is still writing its frame-time globals at the
+   * end of loading; retry for up to 10 s before giving up */
+  { int fps_ok = 0;
+    for (int a = 0; a < 10 && !fps_ok && find_game() == pid; a++) { if (a) { fprintf(f, "live FPS: retry %d in 1 s\n", a); sleep(1); } fps_ok = apply_live_fps(pid, f); }
+    if (!fps_ok) { fclose(f); notify("Amalgam: live FPS setup failed; see mihawk.txt"); return 1; } }
   #endif
   /* quadro extra: so com o 4o buffer (boot3 da Private). Conta corrente da tela em unidades de 1 atualizacao (16,67 ms) */
   s.gen_idx2 = -1;
@@ -1098,7 +1197,7 @@ int main(void) {
     fprintf(f, "quadro extra: ligado (relogio %.1f MHz, conta corrente da tela)\n", g_tsc_mhz);
   }
   if (!s.fn_dmsize || !s.fn_alloc || !s.fn_map || !s.fn_munmap || !s.fn_release || !s.fn_submit || !s.fn_setflip || !s.fn_mmap || !s.fn_wait || !g_game[0] || !g_game[1]) {
-    fclose(f); notify("LPZ Framegen: unresolved symbol"); return 1;
+    fclose(f); notify("Amalgam: unresolved symbol"); return 1;
   }
   /* the memory we borrow must be free: zero, or our own routine/state left by an earlier start in this game session.
    * Another game patch living there would be overwritten and the game would crash (LPZ PR #12) */
@@ -1115,7 +1214,7 @@ int main(void) {
       const size_t drs_off = __builtin_offsetof(struct mh_state, drs_scale_bits);
       uint32_t seeded = 0;
       memcpy(&seeded, st + drs_off, sizeof seeded);
-      if (seeded != drs40_scale_bits(GK_DRS_START_PCT)) used = 1;
+      if (seeded != drs40_scale_bits(g_drs_start)) used = 1;
       for (size_t j = 0; j < sizeof st; j++)
         if (j < drs_off || j >= drs_off + sizeof seeded) used |= st[j];
 #else
@@ -1123,12 +1222,12 @@ int main(void) {
 #endif
     }
     if (used) { fprintf(f, "area de codigo ou estado em uso por outra coisa (outro patch do jogo?)\n"); fclose(f);
-                notify("LPZ Framegen: another game patch uses the same memory - remove it and restart the game"); return 1; } }
+                notify("Amalgam: another game patch uses the same memory - remove it and restart the game"); return 1; } }
   /* monta tudo antes de tocar no jogo */
   if (kernel_proc_copyin(pid, &s, MH_STATE_ADDR, sizeof s)) { fprintf(f, "falha estado\n"); fclose(f); return 1; }
   int rc = write_code(pid, MH_BLOB_ADDR, BLOB, sizeof BLOB);
   uint8_t chk[16]; kernel_proc_copyout(pid, MH_BLOB_ADDR, chk, 16);
-  if (rc || memcmp(chk, BLOB, 16)) { fprintf(f, "falha blob\n"); fclose(f); notify("LPZ Framegen: injection failed"); return 1; }
+  if (rc || memcmp(chk, BLOB, 16)) { fprintf(f, "falha blob\n"); fclose(f); notify("Amalgam: injection failed"); return 1; }
   uint64_t magic = MH_MAGIC; kernel_proc_copyin(pid, &magic, MH_STATE_ADDR, 8);
 #ifdef GK_CLOSE_DRAIN
   /* The close hook is active before the generated-frame flip hook. Restore
@@ -1155,10 +1254,13 @@ int main(void) {
 #endif
   /* In the headless build there is no menu or shortcut, so leave the game's
    * pad-read import untouched. */
-  #ifndef LPZ_HEADLESS
+  #if !defined(LPZ_HEADLESS) || defined(GK_MENU)
   /* gancho do controle: troca o ponteiro do scePadReadState na GOT do jogo */
   uint64_t pad_orig = kernel_proc_getlong(pid, MH_PAD_GOT), pad_mine = MH_BLOB_ADDR + BLOB_PAD_OFF;
   int pad_rc = -1;
+#ifdef GK_DRS40
+  if (g_live.dbg_no_pad) { fprintf(f, "diagnostic: controller hook not installed\n"); pad_orig = 0; }
+#endif
   if (pad_orig && pad_orig != pad_mine) {
     kernel_proc_copyin(pid, &pad_orig, MH_STATE_ADDR + __builtin_offsetof(struct mh_state, fn_padread), 8);
     pad_rc = write_code(pid, MH_PAD_GOT, &pad_mine, 8);
@@ -1172,7 +1274,7 @@ int main(void) {
   for (i = 0; i < 50; i++) { usleep(100000); alive = !RD(); if (!alive || s.stage == 3 || s.stage < 0) break; }
   if (!alive) {   /* the game's memory can no longer be read: it crashed or closed. Nothing to uninstall in a dead process */
     fprintf(f, "jogo sumiu apos %d ms durante a montagem\n", (i + 1) * 100);
-    fclose(f); notify("LPZ Framegen: the game closed while frame generation was starting"); return 1;
+    fclose(f); notify("Amalgam: the game closed while frame generation was starting"); return 1;
   }
   fprintf(f, "alocacao: stage=%d fmt=%d rc_alloc=%#x rc_map=%#x va=%#lx stg=%#lx\n", s.stage, s.fmt, s.rc_alloc, s.rc_map, s.va, s.stg);
   if (s.fmt != 28 && s.fmt != 24) { fprintf(f, "unknown game display format %d; no frame generation\n", s.fmt); fclose(f); return 1; }
@@ -1186,7 +1288,7 @@ int main(void) {
           "MihawkGen"
 #endif
           );
-  if (g_hdr) notify("gk-lpz: HDR pipeline selected; checking generated frames");
+  if (g_hdr) notify("Amalgam: HDR pipeline selected; checking generated frames");
   g_stg = s.stg;
   if (s.stage == 3 && g_stg) {   /* teste da area de passagem: 64 bytes ida e volta */
     uint8_t t1[64], t2[64]; for (int j = 0; j < 64; j++) t1[j] = (uint8_t)(j * 7 + 1);
@@ -1254,10 +1356,10 @@ int main(void) {
     }
   } else if (ok && MODE == 2) {
 #ifdef AUTO
-    notify(g_vg_hold ? "LPZ Framegen: pipeline ready, waiting for game vectors"
-                     : "LPZ Framegen: pipeline started, checking generated frames");
+    notify(g_vg_hold ? "Amalgam: pipeline ready, waiting for game vectors"
+                     : "Amalgam: pipeline started, checking generated frames");
 #else
-    notify("LPZ Framegen: MihawkGen ON for 30 s");
+    notify("Amalgam: MihawkGen ON for 30 s");
 #endif
     uint64_t lc = 0, lg = 0;
 #ifdef AUTO
@@ -1267,7 +1369,7 @@ int main(void) {
     int t_switch = 0; uint64_t gen_switch = 0;
     #endif
     #ifdef GK_DRS40
-    struct drs40_ctrl drs_ctrl = {.pct = GK_DRS_START_PCT};
+    struct drs40_ctrl drs_ctrl = {.pct = g_drs_start};
     #endif
     for (int t = 0; ; t++) {
 #ifdef GK_CLOSE_DRAIN
@@ -1291,7 +1393,7 @@ int main(void) {
           }
         }
 #endif
-        #ifndef LPZ_HEADLESS
+        #if !defined(LPZ_HEADLESS) || defined(GK_MENU)
         uint32_t b = 0; kernel_proc_copyout(pid, MH_STATE_ADDR + __builtin_offsetof(struct mh_state, pad_buttons), &b, 4);
         struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
         menu_tick(pid, b, (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000, f);
@@ -1301,13 +1403,14 @@ int main(void) {
       if (t % 10 == 9) gpu_time_report(f);
       RD(); ov_update(pid, &s);
       #ifdef GK_DRS40
+      gk_live_tick(pid, f, &s, &drs_ctrl, t, focus_watch.paused);
       if (drs_ctrl.cooldown_windows != 0xffffffffu)
         drs40_tick(&drs_ctrl, pid, f, &s, focus_watch.paused);
       #endif
       if (!active_reported && s.stage == 5 && s.gen_frames >= 10) {
         active_reported = 1;
         fprintf(f, "generated flip requests observed: game flip calls=%lu generated=%lu stage=%d\n", s.calls, s.gen_frames, s.stage);
-        notify("LPZ Framegen: generated flip requests recorded");
+        notify("Amalgam: generated flip requests recorded");
       }
       #ifndef LPZ_HEADLESS
       if (s.stage == 5 && want_kind() != s.pipe_kind && !g_menu_open) {   /* so depois de fechar o menu: nada de modos no caminho */
@@ -1331,13 +1434,13 @@ int main(void) {
        * take 10 captures 3 s apart, and switch back to Balanced. Not saved to the config. Off with captura_auto=0, and skipped
        * when capture crashed the game last time (crash marker of kind 5) */
       { static int auto_caps;
-        if (g_cap_key == 1 && g_dev_phase != 0) { g_cap_key = 2; notify("LPZ Framegen dev: already captured this session"); }
+        if (g_cap_key == 1 && g_dev_phase != 0) { g_cap_key = 2; notify("Amalgam dev: already captured this session"); }
         if (g_has_cap && g_dev_phase == 0 && g_guard_msg != 5 && s.stage == 5 && !g_vg_hold && !g_menu_open &&
             (s.pipe_kind == 9 || s.pipe_kind == 10) && ((g_auto_cap && t - t_vg_on >= 90) || g_cap_key == 1)) {
           if (g_cap_key == 1) g_cap_key = 2;
           g_dev_phase = 1; g_dev_modo = g_set.modo; g_set.modo = 4;
           fprintf(f, "t=%d captura automatica: comeco\n", t);
-          notify("LPZ Framegen dev: capturing for 30 s - keep doing what you were doing");
+          notify("Amalgam dev: capturing for 30 s - keep doing what you were doing");
         }
         if (s.pipe_kind == 5 && s.stage == 5 && !g_vg_hold && auto_caps < 10 && t % 3 == 0) {
           auto_caps++;
@@ -1345,17 +1448,17 @@ int main(void) {
           RD();
           if (auto_caps == 10) {
             if (g_dev_phase == 1) { g_dev_phase = 2; g_set.modo = g_dev_modo; fprintf(f, "t=%d captura automatica: fim, voltando ao modo %d\n", t, g_set.modo);
-                                    notify("LPZ Framegen dev: captures done - back to 60 FPS"); }
-            else notify("LPZ Framegen: 10 captures done - switch back to Balanced");
+                                    notify("Amalgam dev: captures done - back to 60 FPS"); }
+            else notify("Amalgam: 10 captures done - switch back to Balanced");
           } } }
       if (!access("/data/lpz/gravar", F_OK)) { remove("/data/lpz/gravar"); record(pid, f, &s); RD(); }
       if (t == 20 || (t > 0 && t % 120 == 0)) space_report(f, &s);
-      if (g_vg_hold && s.stage == 5 && t % 5 == 0 && s.pipe_kind >= 1 && s.pipe_kind <= LP_NPIPES && LP_PIPES[s.pipe_kind - 1]->need_ext) {
+      if (g_vg_hold && s.stage == 5 && s.pipe_kind >= 1 && s.pipe_kind <= LP_NPIPES && LP_PIPES[s.pipe_kind - 1]->need_ext) {
         uint64_t a0 = g_ext_addr[0], a1 = g_ext_addr[1], a2 = g_ext_addr[2];
         if (ext_scan(pid, f) && ext_ready() && ext_fits(LP_PIPES[s.pipe_kind - 1])) {
           int r = (g_ext_addr[0] != a0 || g_ext_addr[1] != a1 || g_ext_addr[2] != a2) ? lsfg_rebuild(pid, f, &s) : 1;
           if (r) { g_vg_hold = 0; apply_live(pid); t_vg_on = t; fprintf(f, "t=%d vetores do jogo prontos: frame gen ligada\n", t);
-                   notify("LPZ Framegen: ready - frame generation ON"); }
+                   notify("Amalgam: ready - frame generation ON"); }
         }
         RD();
       }
@@ -1433,7 +1536,7 @@ int main(void) {
       if (s.stage < 0) break;
     }
   }
-  #ifndef LPZ_HEADLESS
+  #if !defined(LPZ_HEADLESS) || defined(GK_MENU)
   if (pad_rc == 0) { int r2 = write_code(pid, MH_PAD_GOT, &pad_orig, 8); fprintf(f, "controle devolvido rc=%d\n", r2); }
   #endif
   SETI(req_stop, 1);
@@ -1456,9 +1559,9 @@ int main(void) {
 #endif
   fclose(f);
 #ifdef GK_LSFG_ONLY
-  notify(MODE == 1 ? "gk-lzp-lsfg: snapshot ready" : "gk-lzp-lsfg: OFF");
+  notify(MODE == 1 ? "Amalgam: snapshot ready" : "Amalgam: OFF");
 #else
-  notify(MODE == 1 ? "LPZ Framegen: MihawkGen snapshot ready" : "LPZ Framegen: MihawkGen OFF");
+  notify(MODE == 1 ? "Amalgam: MihawkGen snapshot ready" : "Amalgam: MihawkGen OFF");
 #endif
   return 0;
 }

@@ -98,17 +98,33 @@ static int another_launcher(void) {
   if (op > 0 && op != getpid() && ob && ob == boot_time() && now - ot >= 0 && now - ot < 15) return 1;
   heartbeat(); return 0;
 }
-static void nap(unsigned s) { while (s) { heartbeat(); unsigned k = s < 2 ? s : 2; sleep(k); s -= k; } }
+#include "web.h"
+/* waits ms milliseconds while answering the web UI */
+static void nap_ms(unsigned ms) {
+  struct timespec t0, t; clock_gettime(CLOCK_MONOTONIC, &t0);
+  for (;;) {
+    heartbeat();
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    long el = (t.tv_sec - t0.tv_sec) * 1000L + (t.tv_nsec - t0.tv_nsec) / 1000000L;
+    if (el >= (long)ms) return;
+    long left = (long)ms - el; web_poll(left < 100 ? (int)left : 100);
+  }
+}
+static void nap(unsigned s) { nap_ms(s * 1000u); }
 int main(void) {
   mkdir("/data/lpz", 0777);
-  if (another_launcher()) { notify("LPZ Framegen: already running - restart the console to load a different version"); return 1; }
+  if (another_launcher()) { notify("Amalgam: already running - restart the console to load a different version"); return 1; }
   g_log = fopen("/data/lpz/auto.txt", "w");
   logf2("lpz framegen auto " LPZ_VERSION ": residente");
+  { char line[160];
+    if (web_init()) snprintf(line, sizeof line, "web UI: http://%s:%d", g_ip, g_web_port);
+    else snprintf(line, sizeof line, "web UI: could not open a port (%d-%d busy)", GK_WEB_PORT, GK_WEB_PORT + 2);
+    logf2(line); }
   /* o que a frame gen precisa do GTA VI FPS Unlocker agora vem no proprio LPZ (boot3). Se ele estiver rodando junto,
    * ele pode destravar o FPS (o padrao dele e fps=60) e brigar com as mesmas correcoes: avisa. */
   if (unlocker_running()) {
     logf2("GTA VI FPS Unlocker already running; refusing concurrent game patches");
-    notify("LPZ Framegen: stop the separate FPS Unlocker before loading this payload");
+    notify("Amalgam: stop the separate FPS Unlocker before loading this payload");
     remove("/data/lpz/auto.pid");
     return 1;
   }
@@ -123,7 +139,7 @@ int main(void) {
   if (pack) fclose(pack);
   if (!pack_ok) {
     logf2("private lossless.pack missing or wrong ABI; refusing game patches");
-    notify("gk-lzp-lsfg: copy your private lossless.pack to /data/lpz first");
+    notify("Amalgam: copy your private lossless.pack to /data/lpz first");
     remove("/data/lpz/auto.pid");
     return 1;
   }
@@ -132,55 +148,64 @@ int main(void) {
   struct fps_compat fps;
   if (fps_compat_load(FPS_COMPAT_PATH, &fps) != 1) {
     logf2("fps.txt missing or unsupported; refusing game patches");
-    notify("LPZ Framegen: check fps.txt; this build needs FPS 30/60 and explicit refresh_hz");
+    notify("Amalgam: check fps.txt; this build needs FPS 30/60 and explicit refresh_hz");
     remove("/data/lpz/auto.pid");
     return 1;
   }
-  notify("LPZ Framegen " LPZ_VERSION ": merged payload waiting for GTA VI");
+  notify("Amalgam " LPZ_VERSION ": merged payload waiting for GTA VI");
   #else
 #ifdef GK_LSFG_ONLY
-  notify("gk-lzp-lsfg v0.8: waiting for GTA VI");
+  { char msg[160];
+    if (g_web >= 0) snprintf(msg, sizeof msg, "Amalgam " LPZ_VERSION ": waiting for GTA VI. Settings: http://%s:%d", g_ip, g_web_port);
+    else snprintf(msg, sizeof msg, "Amalgam " LPZ_VERSION ": waiting for GTA VI (web UI unavailable)");
+    notify(msg); }
 #else
-  notify("LPZ Framegen " LPZ_VERSION ": LPZ-only payload waiting for GTA VI");
+  notify("Amalgam " LPZ_VERSION ": LPZ-only payload waiting for GTA VI");
 #endif
   #endif
   for (int ciclo = 1; ; ciclo++) {
     char line[160];
     /* 1. sem jogo: dispara o boot3 (ele espera o jogo para sempre) */
+    g_phase = "waiting for GTA VI to close (it was already open)";
     while (find_game() > 0) nap(2);              /* (se ligou com o jogo aberto, espera ele fechar) */
+    g_phase = "waiting for GTA VI to start";
     int r = launch(elf_boot3, elf_boot3_end);
     snprintf(line, sizeof line, "ciclo %d: boot3 disparado rc=%d", ciclo, r); logf2(line);
     if (r) { nap(10); continue; }
     /* 2. espera o jogo abrir e o 3o buffer ser registrado */
     pid_t pid = -1;
-    for (;;) { pid = find_game(); if (pid > 0) break; nap(1); }
+    for (;;) { pid = find_game(); if (pid > 0) break; nap_ms(250); }
+    g_phase = "game starting: patching at launch";
     int ok = 0;
     /* rede de seguranca: o boot3 congela o jogo (SIGSTOP) para aplicar as correcoes; se ele cair no meio, o jogo
      * ficaria parado para sempre. Nos primeiros 30 s, manda SIGCONT a cada segundo (sem efeito se ja esta rodando). */
     int hdr = 0;
-    for (int t = 0; t < 600 && find_game() == pid; t++) {
-      if (t >= 3 && t < 30) kill(pid, SIGCONT);
+    for (int t = 0; t < 2400 && find_game() == pid; t++) {   /* QoL: every 250 ms (was 1 s), same 10 min limit */
+      if (t >= 12 && t < 120 && t % 4 == 0) kill(pid, SIGCONT);
       uint32_t st = third_buffer_state(pid);
       if (st == 2) { ok = 1; break; }
       if (st == 3) { hdr = 1; break; }
-      nap(1);
+      nap_ms(250);
     }
     uint8_t display_fmt = 0;
     if (ok) kernel_proc_copyout(pid, BASE + 0xE7BBA94, &display_fmt, sizeof display_fmt);
     snprintf(line, sizeof line, "ciclo %d: jogo pid=%d 3o buffer=%d hdr_bloqueado=%d formato=%u (%s)",
              ciclo, pid, ok, hdr, display_fmt, display_fmt == 24 ? "HDR" : display_fmt == 28 ? "SDR" : "unknown"); logf2(line);
     if (hdr) {
+      g_phase = "HDR display buffer rejected: frame generation off this session";
 #ifdef GK_HDR_AUTO
-      notify("gk-lpz: HDR display buffer was rejected; frame generation left off");
+      notify("Amalgam: HDR display buffer was rejected; frame generation left off");
 #else
-      notify("LPZ Framegen: HDR is not supported yet - turn off HDR in PS5 settings");
+      notify("Amalgam: HDR is not supported yet - turn off HDR in PS5 settings");
 #endif
     } else if (ok) {
-      nap(8);                                     /* deixa a abertura assentar */
+      g_live_pid = pid; live_patches();           /* settings changed since boot3 read gk.txt */
+      g_phase = "waiting for gameplay: frame generation starts by itself";
+      nap(2);                                     /* QoL: was 8 s; the injector's gameplay gate checks the display itself */
       if (find_game() == pid) {
 #ifdef GK_HDR_BUFFER_ONLY
         logf2("HDR buffer-only diagnostic: third buffer registered; GPU generator deliberately not started");
-        notify("gk-lpz HDR buffer-only diagnostic: no generated frames this session");
+        notify("Amalgam HDR buffer-only diagnostic: no generated frames this session");
 #else
 #ifdef GK_HDR_AUTO
         /* boot3 confirms HDMI 120 Hz and the game divider patch before the
@@ -193,24 +218,30 @@ int main(void) {
         }
         if (ready120 != 0x12001200u) {
           logf2("120 Hz was not confirmed; frame generation left off in this game session");
-          notify("gk-lpz: 120 Hz could not be confirmed; frame generation left off");
+          notify("Amalgam: 120 Hz could not be confirmed; frame generation left off");
         } else {
 #endif
-        r = launch(elf_mihawk, elf_mihawk_end);
+        if (g_cfg.dbg_no_mihawk) { logf2("diagnostic: frame-gen process not started"); g_phase = "diagnostic: frame generation not started"; r = 0; }
+        else r = launch(elf_mihawk, elf_mihawk_end);
         snprintf(line, sizeof line, "ciclo %d: frame gen disparada rc=%d", ciclo, r); logf2(line);
+        g_phase = r ? "frame generation could not be started (see auto.txt)" : "waiting for gameplay: frame generation starts by itself";
 #ifdef GK_HDR_AUTO
         }
 #endif
 #endif
       }
     } else {
-      notify("LPZ Framegen: third buffer missing, frame generation not started");
+      g_phase = "third display buffer missing: frame generation not started";
+      notify("Amalgam: third buffer missing, frame generation not started");
     }
     /* 3. espera o jogo fechar */
-    while (find_game() == pid) nap(2);
+    while (find_game() == pid) nap(1);
+    g_live_pid = 0;
+    g_phase = "game closed";
     snprintf(line, sizeof line, "ciclo %d: jogo fechou", ciclo); logf2(line);
 #ifdef GK_ONE_SESSION
     logf2("one-session mode: no new boot3 or injector until a cold reboot");
+    g_phase = "game closed: restart the console to play with frame generation again";
     for (;;) nap(10);  /* keep auto.pid fresh, preventing a second launcher */
 #endif
     nap(2);

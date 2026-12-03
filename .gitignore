@@ -7,3 +7,8 @@ install/release/
 local-builder/
 test-logs/
 install/payload/gk-lzp-lsfg-drs40-trial.elf
+
+# generated at build time
+source/auto/web_page.h
+source/boot3/gk_tab.h
+build/

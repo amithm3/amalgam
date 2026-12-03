@@ -1,19 +1,19 @@
 {
-  "name": "gk-lzp-lsfg",
+  "name": "Amalgam",
   "payloads": [
     {
-      "id": "gk-lzp-lsfg",
-      "name": "gk-lzp-lsfg",
-      "filename": "gk-lzp-lsfg.elf",
-      "url": "https://github.com/gangouskhan/gk-lzp-lsfg/releases/download/v0.9/gk-lzp-lsfg.elf",
-      "description": "GTA VI PPSA38500 01.002.001: 2x LSFG with dynamic render scale for base PS5, 4K/120 Hz VRR. Requires your private lossless.pack.",
-      "version": "v0.9",
-      "last_update": "2026-12-03",
+      "id": "amalgam",
+      "name": "Amalgam",
+      "filename": "amalgam.elf",
+      "url": "https://github.com/amithm3/amalgam/releases/download/v0.10.0/amalgam.elf",
+      "description": "GTA VI PPSA38500 01.002.001: 2x LSFG frame generation (fork of gk-lzp-lsfg) with a Graphics tab in the game's Settings, web UI, overlay menu, live settings and visual fixes. Requires your private lossless.pack.",
+      "version": "v0.10.0",
+      "last_update": "2026-12-04",
       "category": "Graphics",
-      "checksum": "b866769e4f8f5e0aed19e0c7d1d726db2c17ef906ca62f70d28376939f9dc088",
-      "author": "gangouskhan",
-      "details_url": "https://raw.githubusercontent.com/gangouskhan/gk-lzp-lsfg/main/README.md",
-      "source": "https://github.com/gangouskhan/gk-lzp-lsfg"
+      "checksum": "c2eef1c2693ce83df7b6324a945f7cc99b3da2dd1f85208927271215c3853533",
+      "author": "amithm3 (based on gk-lzp-lsfg by gangouskhan and LPZ Framegen by Lilpez)",
+      "details_url": "https://raw.githubusercontent.com/amithm3/amalgam/main/README.md",
+      "source": "https://github.com/amithm3/amalgam"
     }
   ]
 }

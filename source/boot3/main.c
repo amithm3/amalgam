@@ -74,7 +74,7 @@ static const uint8_t STOCK[10] = {0xb8, 0x50, 0x35, 0x00, 0x00, 0xbb, 0x80, 0x2d
 static const uint32_t POOL_RVAS[10] = {0xc7a3e1u, 0xc7a627u, 0x148f3b7u, 0x64a230eu, 0x67a2cf2u,
                                        0x8480de4u, 0x84811d7u, 0x85443a4u, 0x8b032ecu, 0x8b03968u};
 static const uint64_t POOL_STOCK = 0x185c00000ULL;
-static const uint64_t POOL_NEW = 0x185c00000ULL - POOL_CUT;
+static uint64_t POOL_NEW = 0x185c00000ULL - POOL_CUT;   /* QoL: lowered by gk.txt dbg_pool_extra at launch */
 static struct fps_compat g_fps;
 
 static FILE *g_log;
@@ -102,6 +102,53 @@ static int write_code(pid_t pid, intptr_t addr, const void *buf, size_t len) {
   int rc = kernel_proc_copyin(pid, buf, addr, len);
   kernel_mprotect(pid, pg, n, old);
   return rc;
+}
+#include "../shared/gk_cfg.h"
+#include "../shared/gk_patches.h"
+#include "gk_tab.h"
+static struct gk_cfg g_gk;
+#include "../shared/gk_tab_sync.h"
+/* gk tab in the game's Settings (mktab.py): data and code into unused page slack, then three hooks that chain
+ * behind VI-Patch's. Every line must be blank (or already ours); hooks must hold the stock bytes (or ours).
+ * All or nothing, and never blocks frame generation. The game is stopped here. */
+static void gk_tab_install(pid_t pid) {
+  static uint8_t cur[8192];
+  int ours = 1;
+  for (int i = 0; i < GKT_NLINES; i++) {
+    const struct gkt_line *l = &GKT_LINES[i];
+    if (l->len > sizeof cur || kernel_proc_copyout(pid, BASE + l->rva, cur, l->len)) { fprintf(g_log, "gk tab: line %d unreadable; not installed\n", i); return; }
+    if (!memcmp(cur, l->new_, l->len)) continue;
+    ours = 0;
+    if (l->old) { if (memcmp(cur, l->old, l->len)) { fprintf(g_log, "gk tab: hook %#x not stock (another patch?); not installed\n", l->rva); return; } }
+    else for (uint32_t k = 0; k < l->len; k++) if (cur[k] && cur[k] != 0xcc) { fprintf(g_log, "gk tab: memory %#x+%#x in use; not installed\n", l->rva, k); return; }
+  }
+  if (ours) { fprintf(g_log, "gk tab: already installed\n"); return; }
+  int done = 0;
+  for (; done < GKT_NLINES; done++) {
+    const struct gkt_line *l = &GKT_LINES[done];
+    if (write_code(pid, BASE + l->rva, l->new_, l->len) || kernel_proc_copyout(pid, BASE + l->rva, cur, l->len) || memcmp(cur, l->new_, l->len)) break;
+  }
+  if (done < GKT_NLINES) {   /* hooks are last: undo in reverse, hooks first */
+    static const uint8_t zero[8192];
+    for (int i = done; i >= 0; i--) { const struct gkt_line *l = &GKT_LINES[i]; write_code(pid, BASE + l->rva, l->old ? l->old : zero, l->len); }
+    fprintf(g_log, "gk tab: write failed at line %d; rolled back\n", done); return;
+  }
+  uint8_t fl[2];
+  if (!kernel_proc_copyout(pid, BASE + GKT_FLAG_RVA, fl, 2) && !memcmp(fl, GKT_FLAG_OLD, 2)) write_code(pid, BASE + GKT_FLAG_RVA, GKT_FLAG_NEW, 2);
+  uint32_t v[GKT_NVALS]; gkt_values(&g_gk, v);
+  for (int i = 0; i < GKT_NVALS; i++) kernel_proc_copyin(pid, &v[i], BASE + GKT_VALS[i].rva, 4);
+  fprintf(g_log, "gk tab: installed in Settings (%d rows)\n", GKT_NVALS);
+}
+static void gk_qol_boot(pid_t pid) {   /* optional visual patches: logged, never block frame generation */
+  const struct { const struct gk_group *g; int want; } q[] = {
+    {&GK_G_VIGNETTE, g_gk.no_vignette}, {&GK_G_DOF, g_gk.no_dof}, {&GK_G_DARK_EDGES, g_gk.no_dark_edges},
+    {&GK_G_LENS_FLARE, g_gk.no_lens_flare}, {&GK_G_INTRO, g_gk.skip_intro},
+  };
+  for (size_t i = 0; i < sizeof q / sizeof q[0]; i++) {
+    if (!q[i].want) { fprintf(g_log, "%s: off in gk.txt\n", q[i].g->name); continue; }
+    const char *why; gk_group_set(pid, q[i].g, 1, 0, &why);
+    fprintf(g_log, "%s: %s\n", q[i].g->name, why);
+  }
 }
 static void restore_pool(pid_t pid) {
   for (int i = 9; i >= 0; i--) {
@@ -336,7 +383,12 @@ static int try_patch(pid_t pid) {
     if (v != POOL_STOCK) { fprintf(g_log, "pool: local %d diferente (%#lx)\n", i, v); return -7; }
   }
   int pool_written = 0, hook_attempted = 0, hdr_option_written = 0, fail = -3;
-  for (int i = 0; i < 10; i++) {
+  if (g_gk.dbg_pool_extra) {
+    POOL_NEW = POOL_STOCK - POOL_CUT - (uint64_t)g_gk.dbg_pool_extra * 0x4000000ULL;
+    fprintf(g_log, "diagnostic: %d MB more taken from the game's main pool\n", g_gk.dbg_pool_extra * 64);
+  }
+  if (g_gk.dbg_no_pool) fprintf(g_log, "diagnostic: game memory pool left at stock size (frame generation may not start)\n");
+  else for (int i = 0; i < 10; i++) {
     uint64_t v = 0; pool_written = i + 1;
     if (write_code(pid, BASE + POOL_RVAS[i], &POOL_NEW, 8) ||
         kernel_proc_copyout(pid, BASE + POOL_RVAS[i], &v, 8) || v != POOL_NEW) goto rollback;
@@ -490,7 +542,7 @@ int main(void) {
   #endif
   g_fps.refresh_hz = 120;
   #ifdef GK_DRS40
-  fprintf(g_log, "DRS40: 40 real FPS target, internal scale 40-50%% starting at 50%%, 4K output, 120 Hz; fps.txt not read\n");
+  fprintf(g_log, "DRS40 QoL build: 40 real FPS target, 4K output, 120 Hz; scale range and graphics from gk.txt; fps.txt not read\n");
   #else
   fprintf(g_log, "LPZ visuals: 50%% scale, default graphics and generator, 60 FPS real cap, timer fix, HDMI 120 Hz; fps.txt not read\n");
   #endif
@@ -503,16 +555,16 @@ int main(void) {
   int fps_file = fps_compat_load(FPS_COMPAT_PATH, &g_fps);
   if (fps_file != 1) {
     fprintf(g_log, "fps.txt is missing or has invalid/unsupported settings; game left untouched\n");
-    fclose(g_log); notify("LPZ Framegen: check fps.txt (need 30/60 FPS, 50-67%, 4K)"); return 1;
+    fclose(g_log); notify("Amalgam: check fps.txt (need 30/60 FPS, 50-67%, 4K)"); return 1;
   }
   fprintf(g_log, "fps.txt %s: fps=%u res_pct=%u refresh_hz=%u output_res=%u shadows=%u reflections=%u volumetric=%u bvh=%u motion_blur=%u close_fix=%u\n",
           fps_file ? "loaded" : "absent, safe defaults", g_fps.fps, g_fps.res_pct,
           g_fps.refresh_hz, g_fps.output_res, g_fps.low_shadows, g_fps.low_reflections,
           g_fps.low_volumetric, g_fps.low_bvh, g_fps.motion_blur, g_fps.close_fix);
   #endif
-  if (find_game() > 0) { fprintf(g_log, "o jogo ja esta aberto: feche e rode de novo\n"); fclose(g_log); notify("LPZ Framegen: close GTA VI and run again"); return 1; }
+  if (find_game() > 0) { fprintf(g_log, "o jogo ja esta aberto: feche e rode de novo\n"); fclose(g_log); notify("Amalgam: close GTA VI and run again"); return 1; }
 #ifndef WAIT_FOREVER
-  notify("LPZ Framegen: ready. Start GTA VI");
+  notify("Amalgam: ready. Start GTA VI");
 #endif
   long start = ms_now(); pid_t pid = -1;
 #ifdef WAIT_FOREVER
@@ -520,8 +572,16 @@ int main(void) {
 #else
   while (ms_now() - start < 600000) { pid = find_game(); if (pid > 0) break; usleep(1000); }
 #endif
-  if (pid <= 0) { fprintf(g_log, "o jogo nao abriu em 10 min\n"); fclose(g_log); notify("LPZ Framegen: timed out"); return 1; }
+  if (pid <= 0) { fprintf(g_log, "o jogo nao abriu em 10 min\n"); fclose(g_log); notify("Amalgam: timed out"); return 1; }
   fprintf(g_log, "pid=%d achado em %ld ms\n", pid, ms_now() - start);
+  /* read here, not at start: the web UI may have changed it while we waited for the game */
+  { int had = gk_cfg_load(&g_gk); char js[1024]; gk_cfg_json(&g_gk, js, sizeof js);
+    fprintf(g_log, "gk.txt %s: %s\n", had ? "loaded" : "absent, defaults", js);
+#ifdef GK_DRS40
+    g_drs_min = (unsigned)g_gk.drs_min; g_drs_max = (unsigned)g_gk.drs_max;
+    g_fps.fps = (unsigned)g_gk.fps_target;   /* 30 or 40 real; 120 Hz output either way */
+#endif
+  }
   int r = 0, tries = 0;
   int idle = 0;
   for (; tries < 5000; tries++) {                       /* ate ~5 s de tentativas */
@@ -536,16 +596,19 @@ int main(void) {
     if (r == 1) {
       int fixes = 1;
       #ifdef LPZ_HEADLESS
-      if (!apply_fix_group(pid, CLOSE_FIX, 1, "close_fix")) fixes = 0;
-      if (!apply_fix_group(pid, WEATHER_FIX, 7, "weather_fix")) fixes = 0;
-      if (!apply_fix_group(pid, MB_FIX, 2, "LPZ motion blur off")) fixes = 0;
-      if (!apply_fix_group(pid, GFX_FIX, 3, "LPZ Performance graphics")) fixes = 0;
-      #if defined(LPZ_PERF_EXTRAS) || defined(LPZ_OPT_REFL)
-      if (!apply_fix_group(pid, LOW_REFL_MAP, 1, "low_reflections map")) fixes = 0;
-      #endif
-      #if defined(LPZ_PERF_EXTRAS) || defined(LPZ_OPT_BVH)
-      if (!apply_fix_group(pid, LOW_BVH, 1, "low_bvh")) fixes = 0;
-      #endif
+      /* QoL build: every group follows gk.txt (web UI); defaults = the drs65-stockgfx profile */
+      if (g_gk.close_fix && !apply_fix_group(pid, CLOSE_FIX, 1, "close_fix")) fixes = 0;
+      if (g_gk.weather_fix && !apply_fix_group(pid, WEATHER_FIX, 7, "weather_fix")) fixes = 0;
+      if (!g_gk.motion_blur && !apply_fix_group(pid, MB_FIX, 2, "LPZ motion blur off")) fixes = 0;
+      if (g_gk.low_shadows && !apply_fix_group(pid, GFX_FIX, 1, "low_shadows")) fixes = 0;
+      if (g_gk.low_volumetric && !apply_fix_group(pid, GFX_FIX + 1, 2, "low_volumetric")) fixes = 0;
+      if (g_gk.low_reflections && !apply_fix_group(pid, LOW_REFL_MAP, 1, "low_reflections map")) fixes = 0;
+      if (g_gk.low_bvh && !apply_fix_group(pid, LOW_BVH, 1, "low_bvh")) fixes = 0;
+      fprintf(g_log, "graphics: shadows %s, volumetrics %s, reflection map %s, RT BVH %s, motion blur %s\n",
+              g_gk.low_shadows ? "low" : "stock", g_gk.low_volumetric ? "low" : "stock",
+              g_gk.low_reflections ? "low" : "stock", g_gk.low_bvh ? "low" : "stock", g_gk.motion_blur ? "on" : "off");
+      if (g_gk.dbg_no_visual) fprintf(g_log, "diagnostic: visual patches skipped\n"); else gk_qol_boot(pid);
+      if (g_gk.game_menu) gk_tab_install(pid); else fprintf(g_log, "gk tab: off in gk.txt\n");
       if (!build_res_fix(50)) fixes = 0;
       #else
       if (g_fps.close_fix && !apply_fix_group(pid, CLOSE_FIX, 1, "close_fix")) fixes = 0;
@@ -560,7 +623,7 @@ int main(void) {
       if (!build_res_fix((int)g_fps.res_pct)) fixes = 0;
       #endif
 #ifdef GK_DRS40
-      uint32_t drs_old = 0, drs_init = drs40_scale_bits(GK_DRS_START_PCT), drs_check = 0;
+      uint32_t drs_old = 0, drs_init = drs40_scale_bits(g_drs_max), drs_check = 0;
       int drs_blank = !kernel_proc_copyout(pid, DRS_SCALE_ADDR, &drs_old, sizeof drs_old) && !drs_old;
       int drs_seeded = drs_blank &&
           !kernel_proc_copyin(pid, &drs_init, DRS_SCALE_ADDR, sizeof drs_init) &&
@@ -629,7 +692,7 @@ int main(void) {
   fprintf(g_log, "resultado=%d tentativas=%d (sem congelar, esperando o eboot: %d)\n", r, tries, idle);
   fclose(g_log);
 #ifndef GK_BOOT3_NO_FINAL_NOTIFY
-  notify(r == 1 ? "LPZ Framegen: third buffer + 128 MB pool ready" : "LPZ Framegen: not applied, see heap.txt");
+  notify(r == 1 ? "Amalgam: third buffer + 128 MB pool ready" : "Amalgam: not applied, see heap.txt");
 #endif
   return r == 1 ? 0 : 1;
 }
