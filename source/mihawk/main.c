@@ -99,6 +99,9 @@ static void focus_watch_tick(struct focus_watch *w, pid_t pid, FILE *f) {
 #if defined(GK_HDR_AUTO) && (!defined(LPZ_HEADLESS) || !defined(LPZ_NO_GUARD))
 #error GK_HDR_AUTO requires the tested headless MihawkGen without Guard profile
 #endif
+#if defined(GK_LSFG_ONLY) && !defined(NO_LSFG)
+#error GK_LSFG_ONLY requires the private-pack loader
+#endif
 #ifndef MODE
 #define MODE 1
 #endif
@@ -863,13 +866,28 @@ int main(void) {
     if (gp > 0 && !kernel_proc_copyout(gp, HOOK, hk, 5) && memcmp(hk, ORIG, 5)) { notify("LPZ Framegen: already running - restart the console fully to load another version"); return 1; } }
   FILE *f = fopen("/data/lpz/mihawk.txt", "w"); if (!f) return 1;
   setvbuf(f, NULL, _IONBF, 0);
+#ifdef GK_LSFG_ONLY
+  char pack_status[160];
+  if (!lp_pack_load("/data/lpz/lossless.pack", pack_status, sizeof pack_status)) {
+    fprintf(f, "LSFG private pack rejected: %s\n", pack_status);
+    fclose(f); notify("gk-lzp-lsfg: missing or invalid lossless.pack"); return 1;
+  }
+  g_has_lsfg = 1;
+  fprintf(f, "LSFG private pack: %s; no Guard\n", pack_status);
+#endif
   #ifndef LPZ_HEADLESS
   settings_load();
   #else
   #ifdef LPZ_NO_GUARD
+#ifdef GK_LSFG_ONLY
+  g_set.modo = 6;
+  g_set.preset = PRESET_CUSTOM;
+  fprintf(f, "LPZ headless: LSFG without Guard, 50%%, Performance graphics, sharpness 4\n");
+#else
   g_set.modo = 0;  /* MihawkGen alone: isolate Guard's live motion/depth reads. */
   g_set.preset = PRESET_CUSTOM;
   fprintf(f, "LPZ headless: MihawkGen without Guard, 50%%, Performance graphics, sharpness 4\n");
+#endif
   #else
   fprintf(f, "LPZ-only headless: default MihawkGen + Guard, 50%%, Performance graphics, sharpness 4\n");
   #endif
@@ -886,17 +904,24 @@ int main(void) {
     #endif
     g_guard_msg = bad;
 #ifdef GK_HDR_AUTO
+#ifdef GK_LSFG_ONLY
+    notify("gk-lzp-lsfg: previous game session ended during setup; retry after a cold boot");
+#else
     notify("gk-lpz: previous game session ended during setup; using MihawkGen without Guard");
+#endif
 #else
     notify(g_set.modo == 7 ? "LPZ Framegen: the last mode crashed the game - switched back to Balanced (MihawkGen + Guard)"
                            : "LPZ Framegen: MihawkGen + Guard crashed the game - switched to MihawkGen (no Guard)");
 #endif
   }
 #ifdef GK_HDR_AUTO
-  /* This fork's tested profile is MihawkGen without Guard. Keep it on both
-   * display formats, including after an old mode crash marker. HDR game
-   * motion vectors are unreliable in upstream's current implementation. */
+  /* Keep the selected headless generator on both settled display formats,
+   * including after an old mode crash marker. */
+#ifdef GK_LSFG_ONLY
+  g_set.modo = 6; g_set.preset = PRESET_CUSTOM; g_modo_saved = 6;
+#else
   g_set.modo = 0; g_set.preset = PRESET_CUSTOM; g_modo_saved = 0;
+#endif
 #endif
 #ifdef BLIND_AB
   /* blind A/B (dev builds): each game session runs Balanced (A) or Game vectors (B) at random; only this log says which.
@@ -910,7 +935,13 @@ int main(void) {
     fprintf(f, "teste cego: esta sessao = %s\n", g_set.modo == 8 ? "B (Balanced, Guard vectors first)" : g_set.modo == 3 ? "B (Game vectors)" : "A (Balanced)");
   }
 #endif
-  pid_t pid = find_game(); fprintf(f, "lpz framegen mihawk " LPZ_VERSION " modo=%d pid=%d passes=%d kernels=%d total=%#llx\n", MODE, pid, MP_NPASSES, MP_NKERNELS, MP_OFF_TOTAL);
+  pid_t pid = find_game();
+#ifdef GK_LSFG_ONLY
+  fprintf(f, "gk-lzp-lsfg " LPZ_VERSION " mode=%d pid=%d passes=%u kernels=%u total=%#llx\n",
+          MODE, pid, LG50.npasses, LG50.nkernels, (unsigned long long)LG50.total);
+#else
+  fprintf(f, "lpz framegen mihawk " LPZ_VERSION " modo=%d pid=%d passes=%d kernels=%d total=%#llx\n", MODE, pid, MP_NPASSES, MP_NKERNELS, MP_OFF_TOTAL);
+#endif
   if (pid < 0) { fclose(f); notify("LPZ Framegen: open GTA VI first"); return 1; }
   uint8_t cur[5]; kernel_proc_copyout(pid, HOOK, cur, 5);
   if (memcmp(cur, ORIG, 5)) { fprintf(f, "gancho ocupado\n"); fclose(f); notify("LPZ Framegen: hook already in use"); return 1; }
@@ -1081,8 +1112,14 @@ int main(void) {
   if (s.fmt != 28 && s.fmt != 24) { fprintf(f, "unknown game display format %d; no frame generation\n", s.fmt); fclose(f); return 1; }
   g_disp_fmt = s.fmt == 24 ? 50u : 56u;
   g_hdr = s.fmt == 24;
-  fprintf(f, "display path: %s, game format=%u, GPU colour format=%u, MihawkGen without Guard\n",
-          g_hdr ? "HDR" : "SDR", s.fmt, g_disp_fmt);
+  fprintf(f, "display path: %s, game format=%u, GPU colour format=%u, %s without Guard\n",
+          g_hdr ? "HDR" : "SDR", s.fmt, g_disp_fmt,
+#ifdef GK_LSFG_ONLY
+          "LSFG"
+#else
+          "MihawkGen"
+#endif
+          );
   if (g_hdr) notify("gk-lpz: HDR pipeline selected; checking generated frames");
   g_stg = s.stg;
   if (s.stage == 3 && g_stg) {   /* teste da area de passagem: 64 bytes ida e volta */
@@ -1345,6 +1382,10 @@ int main(void) {
   }
 #endif
   fclose(f);
+#ifdef GK_LSFG_ONLY
+  notify(MODE == 1 ? "gk-lzp-lsfg: snapshot ready" : "gk-lzp-lsfg: OFF");
+#else
   notify(MODE == 1 ? "LPZ Framegen: MihawkGen snapshot ready" : "LPZ Framegen: MihawkGen OFF");
+#endif
   return 0;
 }
