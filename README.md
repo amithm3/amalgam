@@ -44,10 +44,9 @@ patches when the pack is missing; it does **not** fall back to MihawkGen.
 
 ## Run the payload
 
-1. Cold boot into your normal jailbreak session with stock OnionHEN and your
-   working kstuff. Keep GTA VI closed. Do not also run the separate GTA VI FPS
-   Unlocker, PS-Patch System or another framegen payload; they can patch the
-   same game and display functions.
+1. Cold boot into your normal jailbreak and working kstuff setup. Keep GTA VI
+   closed. Do not also run the separate GTA VI FPS Unlocker, PS-Patch System or
+   another framegen payload; they can patch the same game and display functions.
 2. In PS5 video settings, set **120 Hz Output** and **VRR** to Automatic and
    enable VRR on your display. Leave your preferred output resolution at 4K.
    For SDR, set PS5 HDR to Off. For the tested 10-bit display path, set HDR to
