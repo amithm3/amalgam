@@ -1,9 +1,8 @@
 #pragma once
 /* Visual QoL patches for GTA VI 01.002.001 (PPSA38500), the same RVAs gk's
- * boot3 uses (runtime address = 0x400000 + rva). No vignette, no dark edges and
- * no depth of field are Amalgam's own patches, written against the game code.
- * No lens flare and skip intro logos are still VI-Patch's byte sequences
- * (src/patches.h), credited in the README, until Amalgam's own replace them.
+ * boot3 uses (runtime address = 0x400000 + rva). Byte sequences from VI-Patch
+ * by ZiZc3 (src/patches.h), used under GPL-3.0 with credit by ZiZc3's
+ * permission (ZiZc3/VI-Patch#156): the groups that need no code cave.
  *
  * Every group is all-or-nothing: it is written only when every site holds
  * the stock bytes (to switch on) or the patched bytes (to switch off).
@@ -25,28 +24,22 @@ struct gk_group {
   int live;    /* 0: next launch only; 1: one byte per site, safe on a running game; 2: running game paused for the write */
 };
 
-/* No vignette (Amalgam's own): the timecycle code applies the speed/aim vignette modifiers in two blocks.
- * Block 1 runs when a state byte == 1: compare with 0xff instead (never true). Block 2 is skipped when
- * (al & 0x40) == 0 or bl: test al with 0 instead, so the skip is always taken. One byte each: live-safe. */
+/* No vignette, VI-Patch's live-safe form: jne -> jno, same target, one byte per site */
 static const struct gk_site GK_VIGNETTE[] = {
-  {0xa722ae, 1, "01", "ff"},   /* cmp byte [state], 1  ->  cmp byte [state], 0xff */
-  {0xa724c4, 1, "40", "00"},   /* test al, 0x40        ->  test al, 0 */
+  {0xa722b0, 1, "85", "81"},
+  {0xa724ce, 1, "85", "81"},
 };
-/* No depth of field (Amalgam's own): the depth-of-field setup has its own "off" path (mode = 0, also stored at
- * +0x1b8) that it takes when a capability check fails. Make that branch unconditional (je -> jmp), one byte. */
+/* No depth of field */
 static const struct gk_site GK_DOF[] = {
-  {0x40253d4, 1, "74", "eb"},
+  {0x40252bb, 1, "02", "00"},
 };
-/* No dark edges (Amalgam's own): the post-effects edge gradient reads five runtime parameters. Point those loads at
- * Amalgam's own neutral constants (1.0 x4, then zeros) in the RELRO page slack; only RIP displacements change. */
-#define GK_EDGE_CONST_RVA 0xa3eff00u
-static const uint8_t GK_EDGE_CONST[32] = {0, 0, 0x80, 0x3f, 0, 0, 0x80, 0x3f, 0, 0, 0x80, 0x3f, 0, 0, 0x80, 0x3f};
+/* No dark edges (POSTFX dynamic gradient): only RIP displacements change, instruction boundaries stay */
 static const struct gk_site GK_DARK_EDGES[] = {
-  {0x64b7466, 8, "c5f81005fe2b2e07", "c5f81005928af303"},     /* -> 1.0 x4 */
-  {0x64b7481, 8, "c5fa1005ff2b2e07", "c5fa1005878af303"},     /* -> 0 */
-  {0x64b748f, 9, "c5f8c605f42b2e074c", "c5f8c605788af3034c"}, /* -> 0 */
-  {0x64b754b, 8, "c5fa10058d2b2e07", "c5fa1005bd89f303"},     /* -> 0 */
-  {0x64b7559, 9, "c5f8c605822b2e074c", "c5f8c605ae89f3034c"}, /* -> 0 */
+  {0x64b7466, 8, "c5f81005fe2b2e07", "c5f81005e2767c03"},
+  {0x64b7481, 8, "c5fa1005ff2b2e07", "c5fa100557f77d03"},
+  {0x64b748f, 9, "c5f8c605f42b2e074c", "c5f8c60548f77d034c"},
+  {0x64b754b, 8, "c5fa10058d2b2e07", "c5fa10058df67d03"},
+  {0x64b7559, 9, "c5f8c605822b2e074c", "c5f8c6057ef67d034c"},
 };
 /* No lens flare: the perf-mode timecycle slot applies PhotoMode_LensFlaresMin (instruction layout changes: launch only) */
 static const struct gk_site GK_LENS_FLARE[] = {
@@ -102,14 +95,6 @@ static int gk_group_set(pid_t pid, const struct gk_group *g, int want, int runni
   if (st < 0) { *why = "bytes differ from stock and from the patch (another tool or game version); left as is"; return -1; }
   if (st == want) { *why = want ? "already on" : "already off"; return st; }
   if (running && !g->live) { *why = "applies at the next game launch"; return st; }
-  if (want && g->s == GK_DARK_EDGES) {   /* our constants first (all zero before = free; or already ours) */
-    uint8_t c[32];
-    if (kernel_proc_copyout(pid, BASE + GK_EDGE_CONST_RVA, c, 32) ||
-        (memcmp(c, GK_EDGE_CONST, 32) && (write_code(pid, BASE + GK_EDGE_CONST_RVA, GK_EDGE_CONST, 32) ||
-         kernel_proc_copyout(pid, BASE + GK_EDGE_CONST_RVA, c, 32) || memcmp(c, GK_EDGE_CONST, 32)))) {
-      *why = "could not write the edge constants; left as is"; return st;
-    }
-  }
   int paused = 0;
   if (running && g->live == 2) {
     if (kill(pid, SIGSTOP)) { *why = "could not pause the game; left as is"; return st; }
