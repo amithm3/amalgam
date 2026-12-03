@@ -1,4 +1,4 @@
-# Amalgam v0.10.3
+# Amalgam v0.10.4
 
 **LSFG frame generation for GTA VI on a jailbroken base PS5, with settings you can change while you play.**
 Amalgam is a fork of [gk-lzp-lsfg](https://github.com/gangouskhan/gk-lzp-lsfg) v0.9, itself a fork of

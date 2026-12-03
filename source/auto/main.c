@@ -27,6 +27,7 @@
 #include "../shared/app_info.h"
 int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
 int sceNotificationSend(int userId, bool isLogged, const char *payload);
+int sceKernelSetProcessName(const char *name);
 static void notify(const char *msg) {
   char buf[512];
   snprintf(buf, sizeof buf, "{\"rawData\":{\"viewTemplateType\":\"InteractiveToastTemplateB\",\"channelType\":\"Downloads\",\"useCaseId\":\"IDC\",\"toastOverwriteType\":\"No\",\"isImmediate\":true,\"priority\":100,\"viewData\":{\"message\":{\"body\":\"%s\"}},\"platformViews\":{}},\"createdDateTime\":\"2026-01-01T00:00:00.000Z\",\"expirationDuration\":0,\"queueType\":\"NotificationQueue\",\"viewTemplateType\":\"InteractiveToastTemplateB\",\"localNotificationId\":\"lpzfg\"}", msg);
@@ -76,7 +77,8 @@ static int unlocker_running(void) {
   if (sysctl(mib, 4, NULL, &sz, NULL, 0)) return 0;
   void *buf = malloc(sz); if (!buf || sysctl(mib, 4, buf, &sz, NULL, 0)) { free(buf); return 0; }
   for (char *p = buf; p < (char *)buf + sz;) { struct kinfo_proc *ki = (struct kinfo_proc *)p; p += ki->ki_structsize;
-    if (strstr(ki->ki_comm, "gtavi_fps") || strstr(ki->ki_comm, "unlockfps")) { found = 1; break; } }
+    if (strstr(ki->ki_comm, "gtavi_fps") || strstr(ki->ki_comm, "unlockfps") ||
+        strstr(ki->ki_comm, "ViceTuner") || strstr(ki->ki_comm, "vicetuner")) { found = 1; break; } }
   free(buf); return found;
 }
 /* one LPZ at a time: a second launcher (loaded again without a full restart; rest mode keeps payloads alive) would run its
@@ -112,6 +114,7 @@ static void nap_ms(unsigned ms) {
 }
 static void nap(unsigned s) { nap_ms(s * 1000u); }
 int main(void) {
+  sceKernelSetProcessName("Amalgam");   /* instead of the loader's generic payload.elf */
   mkdir("/data/lpz", 0777);
   if (another_launcher()) { notify("Amalgam: already running - restart the console to load a different version"); return 1; }
   g_log = fopen("/data/lpz/auto.txt", "w");
@@ -123,8 +126,8 @@ int main(void) {
   /* o que a frame gen precisa do GTA VI FPS Unlocker agora vem no proprio LPZ (boot3). Se ele estiver rodando junto,
    * ele pode destravar o FPS (o padrao dele e fps=60) e brigar com as mesmas correcoes: avisa. */
   if (unlocker_running()) {
-    logf2("GTA VI FPS Unlocker already running; refusing concurrent game patches");
-    notify("Amalgam: stop the separate FPS Unlocker before loading this payload");
+    logf2("GTA VI FPS Unlocker or ViceTuner already running; refusing concurrent game patches");
+    notify("Amalgam: stop the FPS Unlocker / ViceTuner before loading Amalgam");
     remove("/data/lpz/auto.pid");
     return 1;
   }

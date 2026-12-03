@@ -443,11 +443,22 @@ struct fix_site { uint32_t rva; uint8_t len; uint8_t orig[20], patch[20]; };
 static const struct fix_site CLOSE_FIX[] = {
   {0x65742c0u, 7, {0x48,0x8d,0x9d,0x54,0xfe,0xff,0xff}, {0x31,0xdb,0xe9,0x49,0x04,0x00,0x00}},   /* lea rbx,[rbp-0x1ac] -> xor ebx,ebx; jmp */
 };
-/* Weather fix: HSgod's GTA VI FPS Unlocker (GPL-3.0, src/gtavi-unlockfps.c): CWeatherForecast::GetForecastForDate
- * returns 0 (xor eax, eax; ret), so CWeather uses the native regional dynamic weather cycle instead of the broken
- * 01.002.001 calendar forecast. (Amalgam v0.10.0-v0.10.1 used a 7-site cycle patch here.) */
+/* Weather fix: HSgod's "Dynamic weather" (GTA VI FPS Unlocker, GPL-3.0; also in ps5-mvfg and, as the cycle part,
+ * VI-Patch's "Weather fix Classic"): CWeatherForecast::GetForecastForDate returns 0 (xor eax, eax; ret) so the broken
+ * 01.002.001 calendar forecast is skipped, and the weather cycle picks from all 181 of the game's cycles instead of
+ * the region's sunny list (the 7 edits in 0x14e7421..0x14e74a3). */
+#ifndef GK_WX_N
+#define GK_WX_N 8
+#endif
 static const struct fix_site WEATHER_FIX[] = {
   {0x53bb0f0u, 3, {0x55,0x41,0x57}, {0x31,0xc0,0xc3}},
+  {0x14e749fu, 4, {0x41,0x8b,0x0c,0x90}, {0x89,0xd1,0x66,0x90}},
+  {0x14e744du, 3, {0x8d,0x42,0xff}, {0x8d,0x42,0x72}},
+  {0x14e7445u, 4, {0x41,0x8b,0x04,0x90}, {0x89,0xd0,0x66,0x90}},
+  {0x14e7439u, 5, {0x4c,0x8b,0x44,0xfe,0x08}, {0x0f,0x1f,0x44,0x00,0x00}},
+  {0x14e7435u, 4, {0x41,0x89,0x57,0x08}, {0x0f,0x1f,0x40,0x00}},
+  {0x14e742cu, 6, {0x44,0x0f,0xb7,0x4c,0xfe,0x10}, {0x41,0xb9,0xb5,0x00,0x00,0x00}},
+  {0x14e7421u, 9, {0x48,0x8b,0x74,0xd6,0x08,0x48,0x8d,0x3c,0xbf}, {0x6b,0xc0,0x43,0x66,0x0f,0x1f,0x44,0x00,0x00}},
 };
 /* graficos para a frame gen (enderecos do GTA VI 01.002.001; so aplica se o original bater):
  *   motion blur desligado (o borrao estraga o quadro gerado), sombras e volumetricos mais leves (folga de GPU
@@ -520,7 +531,9 @@ rollback:
   fprintf(g_log, "%s: write failed; group rollback attempted\n", name);
   return 0;
 }
+int sceKernelSetProcessName(const char *name);
 int main(void) {
+  sceKernelSetProcessName("Amalgam-boot");
   mkdir("/data/lpz", 0777);
   rename("/data/lpz/boot3.txt", "/data/lpz/boot3_anterior.txt");   /* keep the last launch's log: this one waits for the next */
   g_log = fopen("/data/lpz/boot3.txt", "w"); if (!g_log) return 1;
@@ -576,7 +589,10 @@ int main(void) {
     fprintf(g_log, "gk.txt %s: %s\n", had ? "loaded" : "absent, defaults", js);
 #ifdef GK_DRS40
     g_drs_min = (unsigned)g_gk.drs_min; g_drs_max = (unsigned)g_gk.drs_max;
-    g_fps.fps = (unsigned)g_gk.fps_target;   /* 30 or 40 real; 120 Hz output either way */
+    /* the game always starts on gk's tested 40 launch path: a 30 cap written at launch crashes the game while it
+     * loads. With fps_target=30 the injector switches to 30 live once gameplay starts (gk_set_fps). */
+    g_fps.fps = 40;
+    if (g_gk.fps_target != 40) fprintf(g_log, "target %d -> 60: starts at 40, switched live when gameplay begins\n", g_gk.fps_target);
 #endif
   }
   int r = 0, tries = 0;
@@ -595,7 +611,7 @@ int main(void) {
       #ifdef LPZ_HEADLESS
       /* QoL build: every group follows gk.txt (web UI); defaults = the drs65-stockgfx profile */
       if (g_gk.close_fix && !apply_fix_group(pid, CLOSE_FIX, 1, "close_fix")) fixes = 0;
-      if (g_gk.weather_fix && !apply_fix_group(pid, WEATHER_FIX, 1, "weather_fix")) fixes = 0;
+      if (g_gk.weather_fix && !apply_fix_group(pid, WEATHER_FIX, GK_WX_N, "weather_fix")) fixes = 0;
       if (!g_gk.motion_blur && !apply_fix_group(pid, MB_FIX, 2, "LPZ motion blur off")) fixes = 0;
       if (g_gk.low_shadows && !apply_fix_group(pid, GFX_FIX, 1, "low_shadows")) fixes = 0;
       if (g_gk.low_volumetric && !apply_fix_group(pid, GFX_FIX + 1, 2, "low_volumetric")) fixes = 0;
@@ -609,7 +625,7 @@ int main(void) {
       if (!build_res_fix(50)) fixes = 0;
       #else
       if (g_fps.close_fix && !apply_fix_group(pid, CLOSE_FIX, 1, "close_fix")) fixes = 0;
-      if (!apply_fix_group(pid, WEATHER_FIX, 1, "weather_fix")) fixes = 0;
+      if (!apply_fix_group(pid, WEATHER_FIX, GK_WX_N, "weather_fix")) fixes = 0;
       if (!g_fps.motion_blur && !apply_fix_group(pid, MB_FIX, 2, "motion blur")) fixes = 0;
       if (g_fps.low_shadows && !apply_fix_group(pid, GFX_FIX, 1, "low_shadows")) fixes = 0;
       if (g_fps.low_volumetric) {

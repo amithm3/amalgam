@@ -452,7 +452,7 @@ static void gk_live_init(FILE *f) {
   fprintf(f, "gk.txt %s: %s\n", had ? "loaded" : "absent, defaults", js);
   g_set.fg = g_live.fg; g_set.sharp = g_live.sharp; g_set.fila = g_live.fila;
   g_drs_min = (unsigned)g_live.drs_min; g_drs_max = (unsigned)g_live.drs_max;
-  g_drs_fps = (unsigned)g_live.fps_target;
+  g_drs_fps = 40;   /* boot3 always launches at 40; the first tick switches live to gk.txt's target if it differs */
   g_set.fps = g_live.fps_counter; g_set.c_menu = g_live.menu_combo; g_set.c_fg = g_live.fg_combo;
 }
 /* live switch between 30 and 40 real FPS: the game's frame-time global (data) plus the two launch-time
@@ -1001,7 +1001,9 @@ static int pipe_switch(pid_t pid, FILE *f, struct mh_state *s, uint32_t kind) {
 #undef SETF
 }
 #endif
+int sceKernelSetProcessName(const char *name);
 int main(void) {
+  sceKernelSetProcessName("Amalgam-fg");
   mkdir("/data/lpz", 0777); mkdir("/data/lpz/mh", 0777);
   /* another LPZ already hooked this game (a second launcher still alive): leave everything as it is - its log, the crash
    * marker and the settings belong to the running one (p16+p17: the duplicate read the marker as a crash) */
