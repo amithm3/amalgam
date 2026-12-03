@@ -1003,7 +1003,7 @@ static int pipe_switch(pid_t pid, FILE *f, struct mh_state *s, uint32_t kind) {
 #endif
 int sceKernelSetProcessName(const char *name);
 int main(void) {
-  sceKernelSetProcessName("Amalgam-fg");
+  sceKernelSetProcessName("Amalgam-fg.elf");
   mkdir("/data/lpz", 0777); mkdir("/data/lpz/mh", 0777);
   /* another LPZ already hooked this game (a second launcher still alive): leave everything as it is - its log, the crash
    * marker and the settings belong to the running one (p16+p17: the duplicate read the marker as a crash) */

@@ -114,7 +114,7 @@ static void nap_ms(unsigned ms) {
 }
 static void nap(unsigned s) { nap_ms(s * 1000u); }
 int main(void) {
-  sceKernelSetProcessName("Amalgam");   /* instead of the loader's generic payload.elf */
+  sceKernelSetProcessName("Amalgam.elf");   /* instead of the loader's generic payload.elf */
   mkdir("/data/lpz", 0777);
   if (another_launcher()) { notify("Amalgam: already running - restart the console to load a different version"); return 1; }
   g_log = fopen("/data/lpz/auto.txt", "w");

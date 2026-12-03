@@ -533,7 +533,7 @@ rollback:
 }
 int sceKernelSetProcessName(const char *name);
 int main(void) {
-  sceKernelSetProcessName("Amalgam-boot");
+  sceKernelSetProcessName("Amalgam-boot.elf");
   mkdir("/data/lpz", 0777);
   rename("/data/lpz/boot3.txt", "/data/lpz/boot3_anterior.txt");   /* keep the last launch's log: this one waits for the next */
   g_log = fopen("/data/lpz/boot3.txt", "w"); if (!g_log) return 1;
