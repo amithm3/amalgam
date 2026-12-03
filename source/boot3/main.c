@@ -33,6 +33,9 @@
 #if !defined(LPZ_HEADLESS) || !defined(LPZ_TIMING_ONLY) || !defined(GK_FOCUS_PAUSE)
 #error GK_DRS40 requires the headless timing and focus profile
 #endif
+#if defined(GK_60HZ_SIDE) && (!defined(GK_DRS40) || !defined(GK_HDR_AUTO))
+#error GK_60HZ_SIDE requires the v0.9 DRS and HDR profile
+#endif
 #endif
 #include "../shared/app_info.h"
 #if defined(GK_HDR_AUTO) && (!defined(LPZ_HEADLESS) || !defined(LPZ_TIMING_ONLY) || defined(LPZ_NO_120))
@@ -173,8 +176,8 @@ rollback:
   return -1;
 }
 #ifdef GK_DRS40
-/* A 40-FPS divider on a 60-Hz signal can fall to 20 FPS. If setup fails,
- * return the four early timing instructions to the game's stock behavior. */
+/* Return early timing instructions to stock if the required display gate
+ * fails; the live timer is still untouched at this point. */
 static int fps_restore_stock(pid_t pid) {
   int ok = 1;
   for (size_t i = 0; i < 4; i++) {
@@ -187,12 +190,17 @@ static int fps_restore_stock(pid_t pid) {
         kernel_proc_copyout(pid, BASE + s->rva, now, s->len) ||
         memcmp(now, s->orig, s->len)) ok = 0;
   }
+#ifdef GK_60HZ_SIDE
+  fprintf(g_log, "DRS30: stock FPS timing restore %s\n", ok ? "verified" : "incomplete");
+#else
   fprintf(g_log, "DRS40: stock FPS timing restore %s\n", ok ? "verified" : "incomplete");
+#endif
   return ok;
 }
 #endif
 #endif
 #ifndef LPZ_NO_120
+#ifndef GK_60HZ_SIDE
 static int fps_apply_120(pid_t pid) {
   size_t done = 0, touched = 0;
   for (; done < 6; done++) {
@@ -210,10 +218,12 @@ rollback:
   fprintf(g_log, "force120hz: divider write failed; rollback attempted\n");
   return 0;
 }
+#endif
 
 /* Match v1.21's video-output sequence. Every destination is verified before
  * writing; the executable wrapper and symbol block are inert until the
- * single sceVideoOutOpen GOT pointer is changed last. */
+ * single sceVideoOutOpen GOT pointer is changed last. The 60 Hz side build
+ * replaces the configure call with NOPs before installing this wrapper. */
 static int force120_stage(pid_t pid, const struct force120_syms *syms, uint64_t got) {
   const uint64_t cave_va = BASE + FORCE120_CAVE_RVA;
   uint64_t current_got = 0;
@@ -290,13 +300,27 @@ static int force120_negotiate(pid_t pid) {
     usleep(50000);
   }
   if (status == 1) {
+#ifdef GK_60HZ_SIDE
+    fprintf(g_log, "60 Hz gate: display reports 120 Hz support; no mode change, framegen disabled\n");
+    return 1;
+#else
     fprintf(g_log, "force120hz: HDMI 120 Hz confirmed\n");
     if (fps_apply_120(pid)) {
       const uint8_t auto_lock = 0xff;
       kernel_proc_copyin(pid, &auto_lock, BASE + FORCE120_FRAMELOCK_RVA, 1);
       return 1;
     }
-  } else fprintf(g_log, "force120hz: HDMI result=%u; keeping 60 Hz dividers\n", status);
+#endif
+  }
+#ifdef GK_60HZ_SIDE
+  if (status == 2) {
+    fprintf(g_log, "60 Hz gate: 120 Hz unsupported; leaving default output mode unchanged\n");
+    return 2;
+  }
+  fprintf(g_log, "60 Hz gate: output probe inconclusive (status=%u); framegen disabled\n", status);
+#else
+  else fprintf(g_log, "force120hz: HDMI result=%u; keeping 60 Hz dividers\n", status);
+#endif
   return 0;
 }
 #endif
@@ -484,13 +508,25 @@ int main(void) {
   #else
   #ifdef LPZ_TIMING_ONLY
   #ifdef GK_DRS40
+#ifdef GK_60HZ_SIDE
+  g_fps.fps = 30; g_fps.res_pct = GK_DRS_START_PCT;
+#else
   g_fps.fps = 40; g_fps.res_pct = GK_DRS_START_PCT;
+#endif
   #else
   g_fps.fps = 60; g_fps.res_pct = 50;
   #endif
+#ifdef GK_60HZ_SIDE
+  g_fps.refresh_hz = 60;
+#else
   g_fps.refresh_hz = 120;
+#endif
   #ifdef GK_DRS40
+#ifdef GK_60HZ_SIDE
+  fprintf(g_log, "DRS30 experimental: 30 real FPS target, internal scale 40-50%% starting at 50%%, 4K output, 60 Hz gate; fps.txt not read\n");
+#else
   fprintf(g_log, "DRS40: 40 real FPS target, internal scale 40-50%% starting at 50%%, 4K output, 120 Hz; fps.txt not read\n");
+#endif
   #else
   fprintf(g_log, "LPZ visuals: 50%% scale, default graphics and generator, 60 FPS real cap, timer fix, HDMI 120 Hz; fps.txt not read\n");
   #endif
@@ -600,6 +636,25 @@ int main(void) {
     }
     if (kill(pid, SIGCONT)) fprintf(g_log, "warning: SIGCONT failed (game may have exited)\n");
     #ifndef LPZ_NO_120
+#ifdef GK_60HZ_SIDE
+    if (r == 1 && g_fps.refresh_hz == 60) {
+      int probe = force120_negotiate(pid);
+      if (probe != 2) {
+        if (!kill(pid, SIGSTOP)) {
+          usleep(1000);
+          fps_restore_stock(pid);
+          if (kill(pid, SIGCONT)) fprintf(g_log, "DRS30: SIGCONT failed after display gate rejection\n");
+        } else fprintf(g_log, "DRS30: could not pause game to restore timing after gate rejection\n");
+      } else {
+        /* The 120 Hz configure call is absent in this profile. No six-divider
+         * patch is applied. Only an unsupported result releases Mihawk. */
+        const uint32_t ready = 0x60006000u; uint32_t check = 0;
+        if (kernel_proc_copyin(pid, &ready, CAVE_STATE + 0x28, sizeof ready) ||
+            kernel_proc_copyout(pid, CAVE_STATE + 0x28, &check, sizeof check) || check != ready)
+          fprintf(g_log, "DRS30: 60 Hz gate marker write/readback failed; framegen will stay off\n");
+      }
+    }
+#else
     if (r == 1 && g_fps.refresh_hz == 120) {
       int ready120 = force120_negotiate(pid);
 #ifdef GK_DRS40
@@ -622,6 +677,7 @@ int main(void) {
       }
 #endif
     }
+#endif
     #endif
     if (r != 0) break;
     usleep(1000);

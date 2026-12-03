@@ -139,7 +139,11 @@ int main(void) {
   notify("LPZ Framegen " LPZ_VERSION ": merged payload waiting for GTA VI");
   #else
 #ifdef GK_LSFG_ONLY
+#ifdef GK_60HZ_SIDE
+  notify("gk-lzp-lsfg v0.9 60Hz TEST: waiting for GTA VI");
+#else
   notify("gk-lzp-lsfg v0.8: waiting for GTA VI");
+#endif
 #else
   notify("LPZ Framegen " LPZ_VERSION ": LPZ-only payload waiting for GTA VI");
 #endif
@@ -183,17 +187,26 @@ int main(void) {
         notify("gk-lpz HDR buffer-only diagnostic: no generated frames this session");
 #else
 #ifdef GK_HDR_AUTO
-        /* boot3 confirms HDMI 120 Hz and the game divider patch before the
-         * generator can choose SDR or HDR. A 60 Hz fallback stays untouched. */
-        uint32_t ready120 = 0;
+        /* boot3 publishes the display-mode gate after game timing is ready. */
+#ifdef GK_60HZ_SIDE
+        const uint32_t expected_ready = 0x60006000u;
+#else
+        const uint32_t expected_ready = 0x12001200u;
+#endif
+        uint32_t display_ready = 0;
         for (int t = 0; t < 15 && find_game() == pid; t++) {
-          if (!kernel_proc_copyout(pid, BASE + 0xE7C6F80 + 0x28, &ready120, sizeof ready120) &&
-              ready120 == 0x12001200u) break;
+          if (!kernel_proc_copyout(pid, BASE + 0xE7C6F80 + 0x28, &display_ready, sizeof display_ready) &&
+              display_ready == expected_ready) break;
           nap(1);
         }
-        if (ready120 != 0x12001200u) {
+        if (display_ready != expected_ready) {
+#ifdef GK_60HZ_SIDE
+          logf2("60 Hz side-build gate did not pass; frame generation left off in this game session");
+          notify("gk-lzp: 60 Hz gate did not pass; frame generation left off");
+#else
           logf2("120 Hz was not confirmed; frame generation left off in this game session");
           notify("gk-lpz: 120 Hz could not be confirmed; frame generation left off");
+#endif
         } else {
 #endif
         r = launch(elf_mihawk, elf_mihawk_end);

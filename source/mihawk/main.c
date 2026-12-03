@@ -164,7 +164,11 @@ static int write_code(pid_t pid, intptr_t addr, const void *buf, size_t len) {
 static int apply_live_fps(pid_t pid, FILE *f) {
   #ifdef LPZ_TIMING_ONLY
   #ifdef GK_DRS40
+#ifdef GK_60HZ_SIDE
+  const uint32_t target_fps = 30;
+#else
   const uint32_t target_fps = 40;
+#endif
   #else
   const uint32_t target_fps = 60;
   #endif

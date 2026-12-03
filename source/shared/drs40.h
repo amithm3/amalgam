@@ -8,6 +8,13 @@
 #define GK_DRS_MIN_PCT 40
 #define GK_DRS_MAX_PCT 50
 #define GK_DRS_STEP_PCT 5
+#ifdef GK_60HZ_SIDE
+#define GK_DRS_LOW_FPS_MILLI 28500u
+#define GK_DRS_HIGH_FPS_MILLI 29500u
+#else
+#define GK_DRS_LOW_FPS_MILLI 38500u
+#define GK_DRS_HIGH_FPS_MILLI 39500u
+#endif
 
 static inline uint32_t drs40_scale_bits(unsigned pct) {
   float scale = pct / 100.0f;
@@ -43,14 +50,14 @@ static inline int drs40_step(struct drs40_ctrl *c, uint64_t now_us,
   if (fps_milli) *fps_milli = fps;
   c->samples++;
   if (c->cooldown_windows) c->cooldown_windows--;
-  if (fps < 38500) {
+  if (fps < GK_DRS_LOW_FPS_MILLI) {
     c->good_windows = 0;
     c->cooldown_windows = 6;
     if (c->pct > GK_DRS_MIN_PCT) {
       c->pct -= GK_DRS_STEP_PCT;
       return -1;
     }
-  } else if (fps >= 39500) {
+  } else if (fps >= GK_DRS_HIGH_FPS_MILLI) {
     if (c->good_windows < 5) c->good_windows++;
     if (c->good_windows >= 5 && !c->cooldown_windows && c->pct < GK_DRS_MAX_PCT) {
       c->good_windows = 0;

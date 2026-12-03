@@ -57,4 +57,9 @@ static void force120_build(uint8_t out[sizeof force120_template]) {
   rel = FORCE120_STATUS_RVA - (cave + 0x50u); memcpy(out + 0x48, &rel, 4);
   rel = FORCE120_STATUS_RVA - (cave + 0x59u); memcpy(out + 0x54, &rel, 4);
   rel = FORCE120_STATUS_RVA - (cave + 0x65u); memcpy(out + 0x5d, &rel, 4);
+#ifdef GK_60HZ_SIDE
+  /* Probe 120 Hz support without changing VideoOut. A positive support result
+   * records status 1; unsupported records 2. The configure call is removed. */
+  memset(out + 0x3d, 0x90, 5);
+#endif
 }
