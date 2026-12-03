@@ -1,3 +1,7 @@
 build/
 __pycache__/
 live-tests/
+private/
+install/trial/
+install/release/
+local-builder/
