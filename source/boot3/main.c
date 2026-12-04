@@ -680,18 +680,27 @@ int main(void) {
       int ready120 = force120_negotiate(pid);
 #ifdef GK_DRS40
       if (!ready120) {
+        int stock = 0;
         if (!kill(pid, SIGSTOP)) {
           usleep(1000);
-          fps_restore_stock(pid);
+          stock = fps_restore_stock(pid);
           if (kill(pid, SIGCONT)) fprintf(g_log, "DRS40: SIGCONT failed during 60 Hz fallback\n");
         } else fprintf(g_log, "DRS40: could not pause game for 60 Hz fallback\n");
+        /* 60 Hz display: the game runs its own 30 FPS timing and the injector flips at 60 Hz (LPZ's original 30->60) */
+        if (stock) {
+          const uint32_t ready = GK_READY_60; uint32_t check = 0;
+          if (kernel_proc_copyin(pid, &ready, CAVE_STATE + 0x28, sizeof ready) ||
+              kernel_proc_copyout(pid, CAVE_STATE + 0x28, &check, sizeof check) || check != ready)
+            fprintf(g_log, "60 Hz: ready marker write/readback failed; frame generation will stay off\n");
+          else fprintf(g_log, "60 Hz display: frame generation will run 30 -> 60 at 60 Hz\n");
+        }
       }
 #endif
 #ifdef GK_HDR_AUTO
       /* The launcher waits for this marker before starting either GPU path.
        * It means both HDMI negotiation and the six game dividers succeeded. */
       if (ready120) {
-        const uint32_t ready = 0x12001200u; uint32_t check = 0;
+        const uint32_t ready = GK_READY_120; uint32_t check = 0;
         if (kernel_proc_copyin(pid, &ready, CAVE_STATE + 0x28, sizeof ready) ||
             kernel_proc_copyout(pid, CAVE_STATE + 0x28, &check, sizeof check) || check != ready)
           fprintf(g_log, "HDR auto: 120 Hz ready marker write/readback failed; framegen will stay off\n");
@@ -704,6 +713,9 @@ int main(void) {
   }
   fprintf(g_log, "resultado=%d tentativas=%d (sem congelar, esperando o eboot: %d)\n", r, tries, idle);
   fclose(g_log);
+  if (r != 1) {   /* the launcher names this reason instead of a bare "third buffer missing" */
+    FILE *rf = fopen(GK_BOOT3_RESULT, "w"); if (rf) { fprintf(rf, "%d\n", r); fclose(rf); }
+  }
 #ifndef GK_BOOT3_NO_FINAL_NOTIFY
   notify(r == 1 ? "Amalgam: third buffer + 128 MB pool ready" : "Amalgam: not applied, see heap.txt");
 #endif

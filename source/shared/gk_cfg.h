@@ -12,6 +12,22 @@
 #define GK_CFG_PATH "/data/lpz/gk.txt"
 #define GK_STATUS_PATH "/data/lpz/gk_status.txt"
 #define GK_WEB_PORT 6161
+/* boot3 -> launcher/injector, at the third-buffer record + 0x28: which display path frame generation may use */
+#define GK_READY_120 0x12001200u   /* HDMI 120 Hz and the game's dividers: 30->60 or 40->80 */
+#define GK_READY_60  0x06000600u   /* 60 Hz display, stock 30 FPS timing restored: LPZ's 30->60 at 60 Hz */
+/* boot3 -> launcher: why the launch patches were not applied (one integer, boot3's result code) */
+#define GK_BOOT3_RESULT "/data/lpz/boot3_result.txt"
+static inline const char *gk_boot3_reason(int r) {
+  switch (r) {
+  case -1: return "Amalgam: game version not supported (needs GTA VI 01.002.001); frame generation off";
+  case -2: return "Amalgam: loaded too late. Close GTA VI, load Amalgam, then start the game";
+  case -5: case -8: case -9:
+           return "Amalgam: another patcher (FPS Unlocker, ViceTuner, VI-Patch, patch XML) changed the game first. Load Amalgam alone";
+  case -11: return "Amalgam: a launch patch failed; frame generation off this session (see /data/lpz/boot3.txt)";
+  case 0:  return "Amalgam: the game did not finish loading in time; frame generation off this session";
+  default: return "Amalgam: launch patches not applied; frame generation off (see /data/lpz/boot3.txt)";
+  }
+}
 
 struct gk_cfg {
   /* live, applied by the injector */
@@ -29,6 +45,7 @@ struct gk_cfg {
   /* in-game menu */
   int fps_counter, menu_combo, fg_combo;
   int game_menu;       /* gk tab in GTA VI's own Settings (next start) */
+  int multi_session;   /* 1: patch every game start in one console boot; 0: gk's one session per boot */
   /* diagnostics (next start): leave one part of gk out to find a conflict */
   int dbg_no_mihawk, dbg_no_pad, dbg_no_pool, dbg_no_visual;
   int dbg_pool_extra;  /* extra memory freed from the game's main pool at launch, in 64 MB steps (0..4) */   /* combos: index into the menu's list (0 L1+R1+Right, 1 L1+R1+Left, ...) */
@@ -44,7 +61,7 @@ static const struct gk_key GK_KEYS[] = {
   GK_K(low_shadows, 0, 1, 1), GK_K(low_volumetric, 0, 1, 1), GK_K(low_reflections, 0, 1, 1),
   GK_K(low_bvh, 0, 1, 1), GK_K(motion_blur, 0, 1, 1),
   GK_K(weather_fix, 0, 1, 1), GK_K(close_fix, 0, 1, 1),
-  GK_K(fps_counter, 0, 1, 1), GK_K(menu_combo, 0, 6, 1), GK_K(fg_combo, 0, 6, 1), GK_K(game_menu, 0, 1, 1),
+  GK_K(fps_counter, 0, 1, 1), GK_K(menu_combo, 0, 6, 1), GK_K(fg_combo, 0, 6, 1), GK_K(game_menu, 0, 1, 1), GK_K(multi_session, 0, 1, 1),
   GK_K(dbg_no_mihawk, 0, 1, 1), GK_K(dbg_no_pad, 0, 1, 1), GK_K(dbg_no_pool, 0, 1, 1), GK_K(dbg_no_visual, 0, 1, 1), GK_K(dbg_pool_extra, 0, 4, 1),
 };
 #define GK_NKEYS ((int)(sizeof GK_KEYS / sizeof GK_KEYS[0]))
@@ -55,7 +72,7 @@ static inline void gk_cfg_defaults(struct gk_cfg *c) {
   c->no_vignette = 1; c->no_dark_edges = 1; c->skip_intro = 1;
   c->low_bvh = 1;                 /* the drs65-stockgfx profile: stock shadows/volumetrics/reflections, lighter RT */
   c->weather_fix = 1; c->close_fix = 1;
-  c->menu_combo = 0; c->fg_combo = 1; c->game_menu = 1;
+  c->menu_combo = 0; c->fg_combo = 1; c->game_menu = 1; c->multi_session = 1;
 }
 static inline int *gk_cfg_field(struct gk_cfg *c, const struct gk_key *k) { return (int *)((char *)c + k->off); }
 

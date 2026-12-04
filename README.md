@@ -1,4 +1,4 @@
-# Amalgam v0.10.5
+# Amalgam v0.10.6
 
 **LSFG frame generation for GTA VI on a jailbroken base PS5, with settings you can change while you play.**
 Amalgam is a fork of [gk-lzp-lsfg](https://github.com/gangouskhan/gk-lzp-lsfg) v0.9, itself a fork of
@@ -33,7 +33,8 @@ Other game versions are not supported: every patch checks the game's bytes first
    **`/data/lpz/lossless.pack`**. Neither the DLL nor its shaders are distributed here.
 2. Cold boot into your jailbreak with GTA VI closed. Leave the separate FPS Unlocker, VI-Patch, PS-Patch System
    and other frame-gen payloads unloaded; they patch the same game functions.
-3. Set PS5 **120 Hz Output** and **VRR** to Automatic and keep 4K output.
+3. Set PS5 **120 Hz Output** and **VRR** to Automatic and keep 4K output. On a 60 Hz display, frame generation
+   runs 30 → 60; 40 → 80 needs 120 Hz.
 4. Load **`install/payload/amalgam.elf`** once (Payload Manager or Web File Manager), then start GTA VI.
    A notification shows the web UI address.
 
@@ -41,8 +42,11 @@ Other game versions are not supported: every patch checks the game's bytes first
 `https://raw.githubusercontent.com/amithm3/amalgam/main/payloads.json`. The catalog supplies only the ELF; your
 `lossless.pack` still goes to `/data/lpz/lossless.pack`.
 
-Like gk, Amalgam patches **one game session per console boot**: after closing GTA VI, restart the console before
-playing with frame generation again (see [INCIDENT-V6-THIRD-CLOSE.md](INCIDENT-V6-THIRD-CLOSE.md)).
+Amalgam patches **every game start in one console boot**: close GTA VI and start it again, and frame generation comes
+back. gk allowed only one session per boot after its testing once saw the console power off when the game closed for
+the third time in a boot (cause unproven; see [INCIDENT-V6-THIRD-CLOSE.md](INCIDENT-V6-THIRD-CLOSE.md)). If your
+console ever powers off when you close the game, turn off **Relaunch without restart** in the web UI (or set
+`multi_session=0` in gk.txt) to go back to one session per boot.
 
 ## Settings
 

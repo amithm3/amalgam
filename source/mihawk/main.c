@@ -447,6 +447,7 @@ static void drs40_write(struct drs40_ctrl *c, pid_t pid, FILE *f, unsigned prior
  * for the web UI. Only data the menu builds already change while playing: fg_on, fila_max, rc_scale and
  * the DRS range. */
 static struct gk_cfg g_live;
+static int g_hz60;   /* 60 Hz display (boot3's GK_READY_60): game on its stock 30 FPS timing, flips at 60 Hz */
 static void gk_live_init(FILE *f) {
   int had = gk_cfg_load(&g_live); char js[1024]; gk_cfg_json(&g_live, js, sizeof js);
   fprintf(f, "gk.txt %s: %s\n", had ? "loaded" : "absent, defaults", js);
@@ -485,7 +486,10 @@ static void gk_live_tick(pid_t pid, FILE *f, const struct mh_state *s, struct dr
     fprintf(f, "t=%d settings: frame gen %s, sharpness %d, queue %d, fps counter %d, shortcuts %d/%d\n", t, n.fg ? "on" : "off", n.sharp, n.fila, n.fps_counter, n.menu_combo, n.fg_combo);
   }
   static int fps_failed;   /* a target that failed is not retried every second */
-  if ((unsigned)n.fps_target != g_drs_fps && n.fps_target != fps_failed) {
+  if (g_hz60 && n.fps_target != 30) {   /* 40 -> 80 needs a 120 Hz display */
+    if (fps_failed != n.fps_target) fprintf(f, "t=%d FPS target %d needs 120 Hz; this 60 Hz display stays at 30 -> 60\n", t, n.fps_target);
+    fps_failed = n.fps_target;
+  } else if ((unsigned)n.fps_target != g_drs_fps && n.fps_target != fps_failed) {
     fps_failed = 0;
     if (gk_set_fps(pid, f, (unsigned)n.fps_target)) { g_drs_fps = (unsigned)n.fps_target; c->good_windows = 0; c->cooldown_windows = 2; c->last_us = 0; }
     else fps_failed = n.fps_target;
@@ -1152,6 +1156,10 @@ int main(void) {
   }
   g_gen = *(uint64_t *)&gst[2]; s.gen_idx = (int32_t)gst[1];
 #endif
+  if (gst[10] == GK_READY_60) {
+    g_hz60 = 1; g_drs_fps = 30;
+    fprintf(f, "60 Hz display: game keeps its own 30 FPS timing; generated frames fill 60 Hz\n");
+  }
   s.display_buf0 = g_game[0]; s.display_buf1 = g_game[1]; s.display_reg_count = gst[12];
   fprintf(f, "3o buffer: estado=%u indice=%u va=%#lx; buffers nossos=%u (4o: indice %u, va %#lx)\n", gst[0], gst[1], g_gen,
           gst[9], gst[9] == 2 ? gst[1] + 1 : 0, gst[9] == 2 ? g_gen + 0x2000000 : 0);
@@ -1176,15 +1184,24 @@ int main(void) {
   struct focus_watch focus_watch;
   /* A readable, game-focused Shell log is required before touching the GPU.
    * This leaves the published v0.6 and earlier trial binaries unchanged. */
-  if (!focus_watch_init(&focus_watch, f)) {
-    fprintf(f, "focus preflight failed; refusing frame generation\n");
-    fclose(f); return 1;
+  /* QoL: the last focus event can still belong to an app used just before the game (the PS5 Settings, a
+   * notification): keep checking for up to 2 min instead of refusing on the first stale reading */
+  { int focused = 0;
+    for (int a = 0; a < 60 && find_game() == pid; a++) {
+      if ((focused = focus_watch_init(&focus_watch, f))) break;
+      if (a == 0) fprintf(f, "focus preflight: the game is not in focus yet; checking again every 2 s\n");
+      sleep(2);
+    }
+    if (!focused) {
+      fprintf(f, "focus preflight failed for 2 min; refusing frame generation\n");
+      fclose(f); notify("Amalgam: GTA VI was not in focus; frame generation not started"); return 1;
+    }
   }
 #endif
   #if !defined(LPZ_HEADLESS) || defined(LPZ_TIMING_ONLY)
   /* QoL: the faster gameplay gate can land while the game is still writing its frame-time globals at the
    * end of loading; retry for up to 10 s before giving up */
-  { int fps_ok = 0;
+  { int fps_ok = g_hz60;   /* 60 Hz: boot3 restored the stock timing; nothing to change */
     for (int a = 0; a < 10 && !fps_ok && find_game() == pid; a++) { if (a) { fprintf(f, "live FPS: retry %d in 1 s\n", a); sleep(1); } fps_ok = apply_live_fps(pid, f); }
     if (!fps_ok) { fclose(f); notify("Amalgam: live FPS setup failed; see mihawk.txt"); return 1; } }
   #endif

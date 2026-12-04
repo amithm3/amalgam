@@ -172,6 +172,7 @@ int main(void) {
     g_phase = "waiting for GTA VI to close (it was already open)";
     while (find_game() > 0) nap(2);              /* (se ligou com o jogo aberto, espera ele fechar) */
     g_phase = "waiting for GTA VI to start";
+    remove(GK_BOOT3_RESULT);
     int r = launch(elf_boot3, elf_boot3_end);
     snprintf(line, sizeof line, "ciclo %d: boot3 disparado rc=%d", ciclo, r); logf2(line);
     if (r) { nap(10); continue; }
@@ -182,12 +183,14 @@ int main(void) {
     int ok = 0;
     /* rede de seguranca: o boot3 congela o jogo (SIGSTOP) para aplicar as correcoes; se ele cair no meio, o jogo
      * ficaria parado para sempre. Nos primeiros 30 s, manda SIGCONT a cada segundo (sem efeito se ja esta rodando). */
-    int hdr = 0;
+    int hdr = 0, boot3_fail = 1;
     for (int t = 0; t < 2400 && find_game() == pid; t++) {   /* QoL: every 250 ms (was 1 s), same 10 min limit */
       if (t >= 12 && t < 120 && t % 4 == 0) kill(pid, SIGCONT);
       uint32_t st = third_buffer_state(pid);
       if (st == 2) { ok = 1; break; }
       if (st == 3) { hdr = 1; break; }
+      if (t % 4 == 0) { FILE *rf = fopen(GK_BOOT3_RESULT, "r");   /* boot3 gave up: no need to wait for the buffer */
+        if (rf) { if (fscanf(rf, "%d", &boot3_fail) != 1) boot3_fail = -99; fclose(rf); break; } }
       nap_ms(250);
     }
     uint8_t display_fmt = 0;
@@ -216,10 +219,14 @@ int main(void) {
         uint32_t ready120 = 0;
         for (int t = 0; t < 15 && find_game() == pid; t++) {
           if (!kernel_proc_copyout(pid, BASE + 0xE7C6F80 + 0x28, &ready120, sizeof ready120) &&
-              ready120 == 0x12001200u) break;
+              (ready120 == GK_READY_120 || ready120 == GK_READY_60)) break;
           nap(1);
         }
-        if (ready120 != 0x12001200u) {
+        if (ready120 == GK_READY_60) {
+          logf2("60 Hz display: frame generation 30 -> 60 at 60 Hz (40 -> 80 needs 120 Hz)");
+          notify("Amalgam: 60 Hz display, frame generation runs 30 -> 60");
+        }
+        if (ready120 != GK_READY_120 && ready120 != GK_READY_60) {
           logf2("120 Hz was not confirmed; frame generation left off in this game session");
           notify("Amalgam: 120 Hz could not be confirmed; frame generation left off");
         } else {
@@ -234,8 +241,15 @@ int main(void) {
 #endif
       }
     } else {
-      g_phase = "third display buffer missing: frame generation not started";
-      notify("Amalgam: third buffer missing, frame generation not started");
+      if (boot3_fail != 1) {
+        snprintf(line, sizeof line, "ciclo %d: boot3 result %d: %s", ciclo, boot3_fail, gk_boot3_reason(boot3_fail)); logf2(line);
+        g_phase = gk_boot3_reason(boot3_fail) + 9;   /* without the "Amalgam: " prefix */
+        notify(gk_boot3_reason(boot3_fail));
+      } else {
+        g_phase = "third display buffer missing: frame generation not started";
+        notify(find_game() == pid ? "Amalgam: the game did not register its display buffers in 10 min; frame generation not started"
+                                  : "Amalgam: GTA VI closed before frame generation could start");
+      }
     }
     /* 3. espera o jogo fechar */
     while (find_game() == pid) nap(1);
@@ -243,9 +257,14 @@ int main(void) {
     g_phase = "game closed";
     snprintf(line, sizeof line, "ciclo %d: jogo fechou", ciclo); logf2(line);
 #ifdef GK_ONE_SESSION
-    logf2("one-session mode: no new boot3 or injector until a cold reboot");
-    g_phase = "game closed: restart the console to play with frame generation again";
-    for (;;) nap(10);  /* keep auto.pid fresh, preventing a second launcher */
+    /* gk held one game session per boot after a console power-off on a third close (INCIDENT-V6-THIRD-CLOSE.md,
+     * cause unproven, before its exit-state guard). multi_session=1 (default) rearms for the next game start. */
+    if (!g_cfg.multi_session) {
+      logf2("one-session mode: no new boot3 or injector until a cold reboot");
+      g_phase = "game closed: restart the console to play with frame generation again";
+      for (;;) nap(10);  /* keep auto.pid fresh, preventing a second launcher */
+    }
+    logf2("relaunch allowed: patching the next game start too");
 #endif
     nap(2);
   }

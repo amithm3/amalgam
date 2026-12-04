@@ -74,7 +74,8 @@ const CMB=['L1+R1+Right','L1+R1+Left','L1+R1+Up','L1+R1+Down','L1+R1+Square','L1
 const MENU=[
 {k:'menu_combo',l:'Open in-game menu',s:'Hold for half a second',t:'seg',v:[0,1,2,3,4,5,6],n:CMB},
 {k:'fg_combo',l:'Frame gen on/off',s:'Hold for half a second',t:'seg',v:[0,1,2,3,4,5,6],n:CMB},
-{k:'game_menu',l:'Graphics tab in the game\u2019s Settings',s:'Settings \u2192 Graphics. Applies at the next start; turn off if the game misbehaves',t:'sw'}];
+{k:'game_menu',l:'Graphics tab in the game\u2019s Settings',s:'Settings \u2192 Graphics. Applies at the next start; turn off if the game misbehaves',t:'sw'},
+{k:'multi_session',l:'Relaunch without restart',s:'Frame generation again after closing and reopening the game. Turn off if the console ever powers off when you close the game',t:'sw'}];
 let S=null,busy=0;const $=id=>document.getElementById(id);
 function toast(m){const t=$('toast');t.textContent=m;t.classList.add('show');clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove('show'),1600);}
 async function post(k,v,label){S.config[k]=v;render();busy=Date.now();
